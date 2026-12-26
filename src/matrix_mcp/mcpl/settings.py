@@ -20,6 +20,11 @@ def _int(name: str, default: int) -> int:
     return int(value) if value else default
 
 
+def _on(name: str) -> bool:
+    """A switch that is on unless it says otherwise."""
+    return os.environ.get(name, "").strip().lower() not in {"0", "false", "no", "off"}
+
+
 @dataclass(frozen=True)
 class ListenerSettings:
     # Invitations are accepted only from these users; others are logged and left pending.
@@ -43,6 +48,16 @@ class ListenerSettings:
     # After this many consecutive messages from bots (bot_users, or us) in a room without a
     # person writing, further bot messages arrive without waking (ambient); 0 = no limit.
     bot_chain_limit: int = 0
+    # matrix_send_message without a thread_id goes where it was asked (the thread or the main
+    # timeline); off for a program host that places its own messages.
+    follow_threads: bool = True
+    # Each active thread is a channel of its own; off: threads arrive in their room's channel.
+    thread_channels: bool = True
+    # A thread channel nobody wrote in for this long is removed; its next message brings it back.
+    thread_idle_hours: float = 72.0
+    # Deliver only from these rooms (and their threads), direct chats, and rooms the host opened.
+    # Empty: from every joined room.
+    only_rooms: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls) -> ListenerSettings:
@@ -69,4 +84,8 @@ class ListenerSettings:
             raw_content=env.get("MATRIX_MCPL_RAW_CONTENT", "").strip().lower()
             in {"1", "true", "yes"},
             bot_chain_limit=_int("MATRIX_MCPL_BOT_CHAIN_LIMIT", 0),
+            thread_channels=_on("MATRIX_MCPL_THREAD_CHANNELS"),
+            thread_idle_hours=float(env.get("MATRIX_MCPL_THREAD_IDLE_HOURS") or 72),
+            only_rooms=_ids(env.get("MATRIX_MCPL_ONLY_ROOMS")),
+            follow_threads=_on("MATRIX_MCPL_FOLLOW_THREADS"),
         )

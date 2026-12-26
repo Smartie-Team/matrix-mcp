@@ -14,7 +14,11 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 CHANNEL_PREFIX = "matrix:"
+# A thread's channel id starts with its room's, so `matrix:!room*` names a room and its threads.
+THREAD_SEPARATOR = "/thread:"
 SNIPPET_MAX = 200
+THREAD_NAME_MAX = 60
+GIVEN_NAME_MAX = 100  # as MSC4558
 _FALLBACK_LINE = re.compile(r"^> ?")
 
 
@@ -79,6 +83,7 @@ class Incoming:
     body: str
     content: dict[str, Any] = field(repr=False)
     thread_id: str | None = None
+    thread_name: str | None = None  # given to it, or the start of its root's text
     reply: ReplyTarget | None = None
     edit_of: str | None = None
     attachment: Attachment | None = None
@@ -91,15 +96,18 @@ def as_dict(value: object) -> dict[str, Any]:
     return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
 
 
-def channel_id(room_id: str) -> str:
-    return f"{CHANNEL_PREFIX}{room_id}"
+def channel_id(room_id: str, thread_id: str | None = None) -> str:
+    room = f"{CHANNEL_PREFIX}{room_id}"
+    return f"{room}{THREAD_SEPARATOR}{thread_id}" if thread_id else room
 
 
-def room_id_of(channel: str) -> str:
-    if not channel.startswith(f"{CHANNEL_PREFIX}!"):
+def parse_channel_id(channel: str) -> tuple[str, str | None]:
+    """The room and, for a thread's channel, the thread root."""
+    room, separator, thread = channel.partition(THREAD_SEPARATOR)
+    if not room.startswith(f"{CHANNEL_PREFIX}!") or (separator and not thread.startswith("$")):
         msg = f"not a Matrix channel id: {channel!r}"
         raise ValueError(msg)
-    return channel[len(CHANNEL_PREFIX) :]
+    return room[len(CHANNEL_PREFIX) :], thread or None
 
 
 def descriptor(room: RoomInfo) -> dict[str, Any]:
@@ -111,6 +119,38 @@ def descriptor(room: RoomInfo) -> dict[str, Any]:
         "direction": "bidirectional",
         "address": {"roomId": room.room_id},
         "metadata": {"kind": kind, "isDirect": room.is_direct, "encrypted": room.encrypted},
+    }
+
+
+def thread_descriptor(
+    room: RoomInfo,
+    thread_id: str,
+    *,
+    name: str | None,
+    last_activity: float,
+    is_open: bool,
+    done: bool = False,
+) -> dict[str, Any]:
+    """A thread as a channel of its own; `is_open`: whether it starts open on the host."""
+    metadata: dict[str, Any] = {
+        "kind": "thread",
+        "isDirect": room.is_direct,
+        "encrypted": room.encrypted,
+        "parentChannelId": channel_id(room.room_id),
+        "lastActivity": datetime.fromtimestamp(last_activity, UTC).isoformat(timespec="seconds"),
+    }
+    if name:
+        metadata["threadName"] = name
+    if done:
+        metadata["done"] = True
+    return {
+        "id": channel_id(room.room_id, thread_id),
+        "type": "matrix",
+        "label": f"{room.label} › {name or 'thread ' + thread_id[:9]}",  # noqa: RUF001
+        "direction": "bidirectional",
+        "address": {"roomId": room.room_id, "threadId": thread_id},
+        "metadata": metadata,
+        "initiallyOpen": is_open,
     }
 
 
@@ -149,6 +189,30 @@ def snippet(text: str | None) -> str | None:
         return None
     flat = " ".join(strip_reply_fallback(text).split())
     return flat[:SNIPPET_MAX] + ("…" if len(flat) > SNIPPET_MAX else "")
+
+
+def thread_name(root_text: str | None) -> str | None:
+    """An unnamed thread's name: the start of its root message."""
+    return _thread_title(snippet(root_text) or "", THREAD_NAME_MAX)
+
+
+def given_thread_name(name: str | None) -> str | None:
+    return _thread_title(name or "", GIVEN_NAME_MAX)
+
+
+def _thread_title(text: str, maximum: int) -> str | None:
+    """On one line and safe inside a header."""
+    flat = _header_name(" ".join(text.split())).replace('"', "'")
+    if len(flat) > maximum:
+        flat = flat[:maximum].rstrip("… ") + "…"
+    return flat or None
+
+
+def thread_root(content: dict[str, Any]) -> str | None:
+    """The thread a message's content puts it in (readable even while it is encrypted)."""
+    relation = as_dict(content.get("m.relates_to"))
+    root = relation.get("event_id") if relation.get("rel_type") == "m.thread" else None
+    return root if isinstance(root, str) else None
 
 
 def _iso(timestamp_ms: int | None) -> str:
@@ -196,7 +260,8 @@ def _message_text(room: RoomInfo, message: Incoming, body: str) -> str:
     header = _speaker(room, message.sender, message.sender_name)
     header += f" [message_id {message.event_id}]"
     if message.thread_id:
-        header += f" [thread {message.thread_id}]"
+        name = f' "{message.thread_name}"' if message.thread_name else ""
+        header += f" [thread {message.thread_id}{name}]"
     if message.edit_of:
         header += f" [edit of message_id {message.edit_of}]"
     lines: list[str] = []
@@ -285,6 +350,7 @@ def build_message(
     optional = {
         "replyToMessageId": message.reply.event_id if message.reply else None,
         "threadId": message.thread_id,
+        "threadName": message.thread_name if message.thread_id else None,
         "editOf": message.edit_of,
         "attachmentPath": attachment.path if attachment else None,
     }
@@ -345,6 +411,7 @@ def build_notice(
     kind: str,
     target_id: str,
     key: str | None = None,
+    thread_id: str | None = None,
     bot_users: re.Pattern[str] | None = None,
 ) -> dict[str, Any]:
     """A reaction to one of our messages, or the deletion of a message we delivered."""
@@ -366,7 +433,9 @@ def build_notice(
                 "senderId": sender,
                 "isPrivate": room.is_direct,
                 "targetMessageId": target_id,
+                **({"threadId": thread_id} if thread_id else {}),
             },
+            **({"threadId": thread_id} if thread_id else {}),
         }
     )
     return result

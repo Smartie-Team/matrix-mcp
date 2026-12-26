@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from collections import deque
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -15,6 +16,15 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _DELIVERED_KEEP = 2000
 _OWN_KEEP = 1000
+
+
+@dataclass
+class ThreadChannel:
+    last_event: str
+    last_activity: float  # when it arrived here, not what its sender claims
+    is_open: bool  # its room was open when it appeared, and nobody closed it since
+    name: str | None = None
+    done: float | None = None  # since when it is marked done
 
 
 class ListenerState:
@@ -27,6 +37,8 @@ class ListenerState:
         self.own_events: deque[str] = deque(maxlen=_OWN_KEEP)
         self.direct_rooms: set[str] = set()
         self.ignored_invites: dict[str, str] = {}
+        # Threads with a channel of their own, by channel id.
+        self.threads: dict[str, ThreadChannel] = {}
 
     @classmethod
     def load(cls, path: Path) -> ListenerState:
@@ -48,6 +60,16 @@ class ListenerState:
         state.ignored_invites = (
             {str(k): str(v) for k, v in invites.items()} if isinstance(invites, dict) else {}
         )
+        saved = data.get("threads")
+        for channel, entry in saved.items() if isinstance(saved, dict) else ():
+            with contextlib.suppress(TypeError, KeyError, ValueError):
+                state.threads[str(channel)] = ThreadChannel(
+                    last_event=str(entry["last_event"]),
+                    last_activity=float(entry["last_activity"]),
+                    is_open=entry["is_open"] is True,
+                    name=entry["name"] if isinstance(entry.get("name"), str) else None,
+                    done=float(entry["done"]) if entry.get("done") is not None else None,
+                )
         return state
 
     def was_delivered(self, event_id: str) -> bool:
@@ -72,6 +94,7 @@ class ListenerState:
             "own_events": list(self.own_events),
             "direct_rooms": sorted(self.direct_rooms),
             "ignored_invites": self.ignored_invites,
+            "threads": {channel: asdict(entry) for channel, entry in self.threads.items()},
         }
         tmp = self.path.with_name(f".{self.path.name}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

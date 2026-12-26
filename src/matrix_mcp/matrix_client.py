@@ -685,24 +685,24 @@ class MatrixAPIClient:
         self, room_id: str | int, *, limit: int = 100, offset: int = 0
     ) -> MatrixRoomMembers:
         return await self._driver.list_room_members(
-            self._resolve_room(room_id), limit=limit, offset=offset
+            self.resolve_room(room_id), limit=limit, offset=offset
         )
 
     async def invite_user(self, room_id: str | int, user_id: str) -> None:
-        await self._driver.invite_user(self._resolve_room(room_id), user_id)
+        await self._driver.invite_user(self.resolve_room(room_id), user_id)
 
     async def get_room_info(self, room_id: str | int) -> MatrixRoomInfo:
-        room = await self._driver.get_room_info(self._resolve_room(room_id))
+        room = await self._driver.get_room_info(self.resolve_room(room_id))
         return self._with_room_ref(room)
 
     async def set_room_name(self, room_id: str | int, name: str) -> str:
-        return await self._driver.set_room_name(self._resolve_room(room_id), name)
+        return await self._driver.set_room_name(self.resolve_room(room_id), name)
 
     async def set_room_topic(self, room_id: str | int, topic: str) -> str:
-        return await self._driver.set_room_topic(self._resolve_room(room_id), topic)
+        return await self._driver.set_room_topic(self.resolve_room(room_id), topic)
 
     async def set_room_avatar(self, room_id: str | int, avatar_url: str) -> str:
-        return await self._driver.set_room_avatar(self._resolve_room(room_id), avatar_url)
+        return await self._driver.set_room_avatar(self.resolve_room(room_id), avatar_url)
 
     async def get_profile(self, user_id: str | None = None) -> MatrixProfile:
         return await self._driver.get_profile(user_id)
@@ -717,7 +717,7 @@ class MatrixAPIClient:
         return await self._driver.search_users(search_term, limit=limit)
 
     async def read_room_recent(self, room_id: str | int, *, limit: int = 20) -> list[MatrixEvent]:
-        resolved_room_id = self._resolve_room(room_id)
+        resolved_room_id = self.resolve_room(room_id)
         grouped_events = getattr(self._driver, "events", None)
         if isinstance(grouped_events, MatrixEvents):
             page = await grouped_events.history(resolved_room_id, limit=limit)
@@ -733,7 +733,7 @@ class MatrixAPIClient:
     async def read_thread(
         self, room_id: str | int, thread_id: str | int, *, limit: int = 50
     ) -> list[MatrixEvent]:
-        resolved_room_id = self._resolve_room(room_id)
+        resolved_room_id = self.resolve_room(room_id)
         resolved_thread_id = self._resolve_event(thread_id)
         events = await self._driver.read_thread(resolved_room_id, resolved_thread_id, limit=limit)
         return [self._with_event_refs(event, thread_root_id=resolved_thread_id) for event in events]
@@ -747,7 +747,7 @@ class MatrixAPIClient:
         mentions: list[str] | None = None,
     ) -> str:
         return await self._driver.send_message(
-            self._resolve_room(room_id),
+            self.resolve_room(room_id),
             body,
             thread_id=self._resolve_optional_event(thread_id),
             mentions=mentions,
@@ -764,7 +764,7 @@ class MatrixAPIClient:
         voice: bool = False,
     ) -> str:
         return await self._driver.send_file(
-            self._resolve_room(room_id),
+            self.resolve_room(room_id),
             file_path,
             thread_id=self._resolve_optional_event(thread_id),
             filename=filename,
@@ -790,7 +790,7 @@ class MatrixAPIClient:
         thread_ref = self._id_store.event_ref(raw_thread_id) if raw_thread_id else None
         return event.model_copy(update={"id": event_ref, "thread_ref": thread_ref})
 
-    def _resolve_room(self, room_id_or_ref: str | int) -> str:
+    def resolve_room(self, room_id_or_ref: str | int) -> str:
         if self._id_store is None:
             return str(room_id_or_ref)
         return self._id_store.resolve_room(room_id_or_ref)

@@ -129,6 +129,12 @@ ignore = [
   "PLR0913", # the listener ties several collaborators together
   "ASYNC109", # MCPL requests take a per-call timeout
 ]
+"tests/test_threads.py" = [
+  "SLF001",  # events are fed to the listener's own handler, as /sync does
+  "PLR0913", # one helper describes every kind of message
+  "PLR2004", # expected values are clearer as literals
+  "RUF001",  # the label's separator is a single angle quotation mark
+]
 "tests/test_history*.py" = [
   "SLF001",  # the unit tests drive the module's private helpers and nio's Olm hooks directly
   "PT018",   # compound checks on one result read best together

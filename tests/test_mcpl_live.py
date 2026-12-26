@@ -373,10 +373,56 @@ async def test_encrypted_dm_round_trip(tmp_path: Path, transcriber: str) -> None
             "is_falling_back": True, "m.in_reply_to": {"event_id": hello_id}}})  # fmt: skip
         threaded = await host.wait_incoming("in the thread")
         assert threaded["threadId"] == hello_id
+        thread_channel = f"matrix:{room_id}/thread:{hello_id}"
+        assert threaded["channelId"] == thread_channel
         assert "chat:thread" in threaded["tags"]
-        in_thread = await host.call(
+        # The root is an encrypted message: its name is its decrypted text.
+        assert threaded["metadata"]["threadName"]
+        assert f'[thread {hello_id} "{threaded["metadata"]["threadName"]}"]' in _text(threaded)
+        # Its starter names it, then marks it done; both events are encrypted and no messages.
+        for kind, mark in (
+            ("moe.crafty.matrix.thread_name", {"name": "Greetings"}),
+            ("app.kite.thread_done", {"done": True}),
+        ):
+            relation = {"rel_type": kind, "event_id": hello_id}
+            marked = await app.room_send(
+                room_id, kind, {**mark, "m.relates_to": relation}, ignore_unverified_devices=True
+            )
+            assert getattr(marked, "event_id", None), marked
+        updated = await host.wait_request(
+            lambda f: (
+                f["method"] == "channels/changed"
+                and any(c["metadata"].get("done") for c in f["params"].get("updated", []))
+            )
+        )
+        [described] = updated["params"]["updated"]
+        assert described["id"] == thread_channel
+        assert described["metadata"]["threadName"] == "Greetings"
+        assert described["label"].endswith(" Greetings")
+        # The edit above also waits for an answer, in the main timeline: the tool does not guess.
+        by_name = {"name": "matrix_send_message"}
+        arguments = {"room_id": room_id, "body": "by tool"}
+        refused = await host.call("tools/call", {**by_name, "arguments": arguments})
+        assert refused["result"]["isError"] is True
+        assert hello_id in _text(refused["result"])
+        assert '"main"' in _text(refused["result"])
+        settled = await host.call(
             "channels/publish",
             {"channelId": f"matrix:{room_id}", "conversationId": "c",
+             "content": [{"type": "text", "text": "main answer"}]},
+        )  # fmt: skip
+        in_main = await sync_until(
+            app, room_id, lambda e: e.event_id == settled["result"]["messageId"]
+        )
+        assert "m.relates_to" not in in_main.source["content"]
+        followed = await host.call("tools/call", {**by_name, "arguments": arguments})
+        result = json.loads(_text(followed["result"]))
+        assert result["thread_id"] == hello_id
+        by_tool = await sync_until(app, room_id, lambda e: e.event_id == result["event_id"])
+        assert by_tool.source["content"]["m.relates_to"]["event_id"] == hello_id
+        in_thread = await host.call(
+            "channels/publish",
+            {"channelId": thread_channel, "conversationId": "c",
              "content": [{"type": "text", "text": "thread answer"}]},
         )  # fmt: skip
         thread_event = await sync_until(
@@ -461,7 +507,10 @@ async def test_encrypted_dm_round_trip(tmp_path: Path, transcriber: str) -> None
         host = Host(env, stderr_log)
         await host.start()
         again = await host.wait_request(lambda f: f["method"] == "channels/register")
-        assert [c["id"] for c in again["params"]["channels"]] == [f"matrix:{room_id}"]
+        assert [c["id"] for c in again["params"]["channels"]] == [
+            f"matrix:{room_id}",
+            thread_channel,
+        ], "the thread keeps its channel"
         away = await host.wait_incoming("while you were away")
         await asyncio.sleep(3)
         texts = [_text(m) for m in host.incoming()]
