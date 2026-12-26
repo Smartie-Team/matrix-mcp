@@ -18,12 +18,55 @@ With an MCPL host that grants the feature set `matrix.messaging`:
 - Attachments are saved under `MATRIX_MCPL_ATTACHMENT_DIR/<room>/` (directories 0700, files 0600,
   names sanitized, size capped). Small images are also inlined, so the model sees them. With a
   transcription service configured, voice messages come with a transcript.
-- `channels/publish` posts Markdown (rendered to HTML), encrypted where the room is. When the
-  message that woke the host was in a thread, the answer goes to that thread. Publishing also
-  sends a read receipt for the last message received in the room.
+- `channels/publish` posts Markdown (rendered to HTML), encrypted where the room is, into the
+  thread or main timeline the channel stands for. Publishing also sends a read receipt
+  for the last message received in the room.
 - `channels/typing` drives the typing indicator.
 - Invitations are accepted only from the users in `MATRIX_MCPL_INVITE_FROM`; other invitations are
   logged and left pending.
+
+## Threads
+
+Each active thread is a channel of its own.
+
+| | |
+| --- | --- |
+| ID | `matrix:<room id>/thread:<root event id>`, e.g. `matrix:!abc/thread:$root`. It starts with the room's channel ID, so a rule for `matrix:!abc*` covers a room and its threads, and one for `matrix:!abc` only the main timeline |
+| Label | `<room> › <thread name>` |
+| Address | `{"roomId": …, "threadId": …}` |
+| Metadata | `kind: "thread"`, `isDirect`, `encrypted`, `parentChannelId`, `threadName`, `lastActivity` (ISO 8601), and `done: true` while it is marked done |
+
+- **Name.** The name given to the thread ([MSC4558](https://github.com/matrix-org/matrix-spec-proposals/pull/4558):
+  `m.thread.name`, or its unstable form `moe.crafty.matrix.thread_name`, up to 100 characters).
+  The newest counts, if it comes from whoever started the thread or someone with the power level for
+  that event type (50 unless the room sets one; creators of a version 12 room always may).
+  Otherwise the start of the root message (about 60 characters), following an edit of it; left out
+  while neither can be read. A rename updates the label; the ID stays. Each message also carries it in its header,
+  `[thread $root "Deploy on Friday?"]`, and as `metadata.threadName`, next to `threadId`.
+- **Routing.** Everything that happens in a thread (messages, edits, reactions, deletions) arrives
+  in its channel and not in the room's. `channels/publish` to a thread's channel posts in the
+  thread; to a room's channel, in the main timeline.
+- **Lifetime.** A thread's channel is registered just before its first new message, and starts
+  open (`initiallyOpen`) if the host has its room open. Existing threads are not listed in bulk.
+  After 72 hours without a message (`MATRIX_MCPL_THREAD_IDLE_HOURS`) it is removed, as are the
+  least recently active above 100; the next message brings it back under the same ID.
+  `lastActivity` is refreshed at most hourly with `channels/changed`, and is exact in
+  `channels/list`.
+- **Done.** The Kite client's mark `app.kite.thread_done` with `{"done": true}` sets
+  `metadata.done`, and an hour later the channel is removed. The next message from someone else, or
+  `{"done": false}`, reopens it. Neither names nor done marks arrive as messages.
+- **`matrix_send_message` without `thread_id`** posts where a message to us waits for an answer,
+  and its result's `thread_id` names that place (`"main"` for the main timeline). If none waits,
+  it is where we last were, unless someone has spoken elsewhere since. When that leaves several
+  places, nothing is sent and the error lists them. `thread_id: "main"` always means the main
+  timeline. `matrix_reply` posts where the message it answers is.
+- **Bots.** `MATRIX_MCPL_BOT_CHAIN_LIMIT` counts each thread and the main timeline separately, and
+  a person resets the one they write in. A new thread starts from the main timeline's count, so
+  opening threads is no way around the limit.
+
+A host that wants one channel per room sets `MATRIX_MCPL_THREAD_CHANNELS=0`: thread messages then
+arrive in the room's channel, and `channels/publish` answers in the thread of the message it
+answers.
 
 ## Tags
 
@@ -59,6 +102,11 @@ baseline: earlier history is not delivered.
 | `MATRIX_MCPL_ATTACHMENT_MAX_BYTES` | Size cap for saved attachments (default 25 MiB) |
 | `MATRIX_MCPL_INLINE_IMAGE_MAX_BYTES` | Largest image inlined for the model (default 3.5 MB) |
 | `MATRIX_MCPL_BOT_USERS` | Regex (full match) of user IDs tagged `chat:from-bot` |
+| `MATRIX_MCPL_BOT_CHAIN_LIMIT` | Bot messages in a row, per thread, after which bots stop waking us until a person writes (default 0: no limit) |
+| `MATRIX_MCPL_THREAD_CHANNELS` | `0`: threads arrive in their room's channel instead of their own ([Threads](#threads)) |
+| `MATRIX_MCPL_THREAD_IDLE_HOURS` | Hours without a message after which a thread's channel is removed (default 72) |
+| `MATRIX_MCPL_FOLLOW_THREADS` | `0`: `matrix_send_message` without `thread_id` always goes to the main timeline |
+| `MATRIX_MCPL_ONLY_ROOMS` | Comma-separated room IDs: deliver only from these and their threads, from direct chats, and from rooms the host opens. For a host whose own channel allowlist cannot name threads in advance |
 | `MATRIX_MCP_ROOM_OWNERS` | Comma-separated user IDs who co-own the rooms and spaces the agent creates ([usage](usage.md#join-leave-and-create-rooms)) |
 | `MATRIX_MCPL_TRANSCRIBE_URL` | OpenAI-compatible base URL (`…/v1`) for voice transcription |
 | `MATRIX_MCPL_TRANSCRIBE_MODEL` / `_TIMEOUT` / `_PROMPT_FILE` | Model, seconds, vocabulary prompt |

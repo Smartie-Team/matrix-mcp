@@ -31,7 +31,7 @@ from matrix_mcp.mcpl.incoming import (
     build_notice,
     descriptor,
     mentions_me,
-    room_id_of,
+    parse_channel_id,
     strip_reply_fallback,
 )
 from matrix_mcp.mcpl.listener import MatrixListener, safe_name
@@ -210,9 +210,9 @@ def test_descriptor_and_channel_ids() -> None:
         "address": {"roomId": "!dm:example.org"},
         "metadata": {"kind": "dm", "isDirect": True, "encrypted": True},
     }
-    assert room_id_of("matrix:!abc") == "!abc"
+    assert parse_channel_id("matrix:!abc") == ("!abc", None)
     with pytest.raises(ValueError, match="not a Matrix channel id"):
-        room_id_of("telegram:1")
+        parse_channel_id("telegram:1")
 
 
 def test_strip_reply_fallback_keeps_plain_quotes() -> None:

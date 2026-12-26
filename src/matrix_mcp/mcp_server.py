@@ -24,6 +24,7 @@ from matrix_mcp.matrix_client import (
     RoomSort,
 )
 from matrix_mcp.matrix_media import MAX_MEDIA_BYTES
+from matrix_mcp.threads import MAIN_TIMELINE, following, resolve_thread
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -223,6 +224,11 @@ class MatrixMCPTools:
     ) -> dict[str, str]:
         """Send text or a local file, with optional thread and explicit text mentions.
 
+        Pass thread_id to choose the thread, or "main" for the room's main timeline. Without
+        it, a live session posts where a message to it waits for an answer, and the result's
+        thread_id names that place; if that could be several places, nothing is sent and the
+        error lists them. matrix_reply posts where the message it answers is.
+
         Markdown text is rendered to Matrix HTML. Text and files sent to end-to-end
         encrypted rooms are encrypted, including the file. voice=true sends an audio
         file (Ogg Opus) as a voice message.
@@ -235,26 +241,42 @@ class MatrixMCPTools:
                 msg = "mentions are supported only for text messages"
                 raise ValueError(msg)
             async with self._client() as client:
+                target = _thread_for(client, room_id, thread_id)
                 event_id = await client.send_file(
                     room_id,
                     file_path,
-                    thread_id=thread_id,
+                    thread_id=target,
                     filename=filename,
                     content_type=content_type,
                     **({"voice": True} if voice else {}),
                 )
-            return {"event_id": event_id}
+            return _sent(event_id, target, followed=thread_id is None)
         if body is None:
             msg = "matrix_send_message requires either body or file_path"
             raise ValueError(msg)
         async with self._client() as client:
+            target = _thread_for(client, room_id, thread_id)
             event_id = await client.send_message(
                 room_id,
                 body,
-                thread_id=thread_id,
+                thread_id=target,
                 mentions=mentions,
             )
+        return _sent(event_id, target, followed=thread_id is None)
+
+
+def _thread_for(
+    client: MatrixMCPClient, room_id: str | int, thread_id: str | int | None
+) -> str | int | None:
+    raw = client.resolve_room(room_id) if isinstance(client, MatrixAPIClient) else str(room_id)
+    return resolve_thread(raw, thread_id)
+
+
+def _sent(event_id: str, thread_id: str | int | None, *, followed: bool) -> dict[str, str]:
+    """The result; it names the place when a live session chose it for the caller."""
+    if not followed or not following():
         return {"event_id": event_id}
+    return {"event_id": event_id, "thread_id": str(thread_id or MAIN_TIMELINE)}
 
 
 AVATAR_TYPES = {
