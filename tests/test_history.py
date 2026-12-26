@@ -5,16 +5,16 @@ import json
 import stat
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from nio.crypto.sessions import InboundGroupSession, OutboundGroupSession
 
 from matrix_mcp import history
+from matrix_mcp.matrix_http import MatrixHTTPError
 from matrix_mcp.mcpl.crosssign import _public, sign_json
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 USER = "@cc-x:example.org"
 
@@ -110,14 +110,42 @@ def test_our_room_keys_carry_the_flag_and_record_it(tmp_path: Path) -> None:
 
 
 class FakeHTTP:
-    def __init__(self, visibility: str | None) -> None:
+    """A room whose history visibility is `visibility`: None = never set, an error = unreadable."""
+
+    def __init__(self, visibility: str | Exception | None) -> None:
         self.visibility = visibility
 
-    async def json(self, method: str, path: str, **_: Any) -> dict[str, Any]:
-        if self.visibility is None:
-            msg = "404"
-            raise RuntimeError(msg)
-        return {"history_visibility": self.visibility}
+    async def room_state(self, room_id: str, event_type: str) -> dict[str, Any] | None:
+        assert event_type == "m.room.history_visibility"
+        if isinstance(self.visibility, Exception):
+            raise self.visibility
+        return None if self.visibility is None else {"history_visibility": self.visibility}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("Matrix API request failed before receiving a response"),
+        MatrixHTTPError("HTTP 500", status_code=500),
+        MatrixHTTPError("HTTP 403", status_code=403, errcode="M_FORBIDDEN"),
+        MatrixHTTPError("HTTP 404", status_code=404, errcode="M_UNRECOGNIZED"),
+    ],
+)
+def test_an_unreadable_visibility_is_not_taken_for_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    client, store = installed(tmp_path)
+    session = OutboundGroupSession()
+    client.olm.outbound_group_sessions["!r"] = session
+    store.set_flag("!r", session.id, True)
+    http = FakeHTTP(failure)
+    asyncio.run(history.prepare_outbound(client, http, "!r"))  # type: ignore[arg-type]
+    assert store.outbound["!r"] is False, "the next key is not marked shareable"
+    assert "!r" not in client.olm.outbound_group_sessions, "and the shareable one is not reused"
+    monkeypatch.setenv("MATRIX_MCP_SHARE_HISTORY_TO", r"@cc-.*:example\.org")
+    result = asyncio.run(history.share_history(client, http, "!r", USER, ["D"]))  # type: ignore[arg-type]
+    assert result["shared"] is False
+    assert "unknown" in result["reason"]
 
 
 def test_outbound_session_is_flagged_by_visibility_and_rotated_when_it_changes(

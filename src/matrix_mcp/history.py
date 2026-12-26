@@ -40,7 +40,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from nio.crypto.attachments import encrypt_attachment
 from nio.crypto.sessions import InboundGroupSession
 
-from matrix_mcp.matrix_http import quote_matrix_id
 from matrix_mcp.matrix_media import EventAttachment, MatrixMedia
 from matrix_mcp.mcpl.crosssign import _signable, _unb64
 
@@ -57,6 +56,8 @@ BUNDLE_TYPES = ("m.room_key_bundle", "io.element.msc4268.room_key_bundle")
 SEND_TYPE = "m.room_key_bundle"
 FLAG_KEYS = ("shared_history", "org.matrix.msc3061.shared_history")
 SHAREABLE = frozenset({"shared", "world_readable"})
+# The setting could not be read: never mark or hand out keys as shareable on a guess.
+UNKNOWN_VISIBILITY = "unknown"
 RECENT_INVITE_SECONDS = 24 * 3600
 PENDING_BUNDLE_SECONDS = 7 * 24 * 3600
 MEGOLM = "m.megolm.v1.aes-sha2"
@@ -170,15 +171,15 @@ def store_of(client: AsyncClient) -> HistoryStore | None:
 
 
 async def history_visibility(http: MatrixHTTP, room_id: str) -> str:
-    room = quote_matrix_id(room_id, sigil="!", label="room ID")
     try:
-        state = await http.json(
-            "GET", f"/_matrix/client/v3/rooms/{room}/state/m.room.history_visibility/"
-        )
-    except RuntimeError:
+        state = await http.room_state(room_id, "m.room.history_visibility")
+    except RuntimeError as exc:
+        _LOGGER.warning("history visibility of %s could not be read: %s", room_id, exc)
+        return UNKNOWN_VISIBILITY
+    if state is None:
         return "shared"  # The spec's default when the room has no such state.
     value = state.get("history_visibility")
-    return value if isinstance(value, str) else "shared"
+    return value if isinstance(value, str) else UNKNOWN_VISIBILITY
 
 
 async def prepare_outbound(client: AsyncClient, http: MatrixHTTP, room_id: str) -> None:
