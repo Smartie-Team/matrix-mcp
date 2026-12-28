@@ -25,7 +25,7 @@ from nio import JoinResponse, MegolmEvent, SyncResponse
 from matrix_mcp import history, threads
 from matrix_mcp import thread_marks as marks
 from matrix_mcp.e2ee import _decrypt_with, set_shared_session
-from matrix_mcp.kite import as_dict, is_round_video, is_voice, transcript_of
+from matrix_mcp.kite import MOVED, as_dict, is_round_video, is_voice, transcript_of
 from matrix_mcp.matrix_events import normalize_timeline_event
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id
 from matrix_mcp.matrix_media import EventAttachment, MatrixMedia
@@ -572,7 +572,9 @@ class MatrixListener:
                 await self._note_root_edit(
                     room_id, str(relation.get("event_id")), str(sender), body
                 )
-            if source.get("type") in {"m.room.message", "m.room.encrypted"}:
+            # A message we moved here answers nobody.
+            is_message = source.get("type") in {"m.room.message", "m.room.encrypted"}
+            if is_message and MOVED not in content:
                 self.note_answered(room_id, thread_id)
                 self.last_own[room_id] = Anchor(event_id, thread_id, time.time())
             return None

@@ -48,6 +48,7 @@ READ_TOOLS = {
 DESTRUCTIVE_TOOLS = {
     "matrix_edit_message",
     "matrix_redact_event",
+    "matrix_move_messages",
     "matrix_leave_room",
     "matrix_kick_user",
     "matrix_ban_user",

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 _MAX_JSON_BYTES = 2 * 1024 * 1024
 _MAX_RATE_LIMIT_DELAY_SECONDS = 5.0
+_MAX_RETRY_AFTER_MS = 86_400_000  # A server may send a number no float can hold.
 RATE_LIMIT_RETRIES = 2
 _CONTROL_CODE_BOUNDARY = 32
 _MAX_TRANSACTION_ID_LENGTH = 255
@@ -38,10 +39,23 @@ _WRITE_LOCKS: weakref.WeakKeyDictionary[
 
 
 class MatrixHTTPError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int, errcode: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        errcode: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.errcode = errcode
+        # Seconds a rate-limited caller was asked to wait.
+        self.retry_after = retry_after
+
+
+class MatrixNoResponseError(RuntimeError):
+    """The connection broke, so the server may or may not have carried the request out."""
 
 
 class MatrixHTTP:
@@ -152,7 +166,7 @@ class MatrixHTTP:
                         response_content = await _read_bounded(response)
                 except httpx.HTTPError as exc:
                     msg = "Matrix API request failed before receiving a response"
-                    raise RuntimeError(msg) from exc
+                    raise MatrixNoResponseError(msg) from exc
 
                 payload = _response_payload(response, response_content, array=array)
                 if isinstance(payload, list):
@@ -172,6 +186,9 @@ class MatrixHTTP:
                         msg,
                         status_code=response.status_code,
                         errcode=errcode,
+                        retry_after=_retry_delay(response, payload)
+                        if response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+                        else None,
                     )
                 return payload
         msg = "Matrix API request exhausted its retry budget"
@@ -327,6 +344,7 @@ async def retry_rate_limited(
             msg,
             status_code=response.status_code,
             errcode=errcode,
+            retry_after=delay,
         )
     await asyncio.sleep(delay)
     return True
@@ -349,9 +367,7 @@ def _retry_delay(response: httpx.Response, payload: dict[str, Any]) -> float:
     if isinstance(retry_after_ms, int) and not isinstance(retry_after_ms, bool):
         if retry_after_ms <= 0:
             return 0.0
-        if retry_after_ms > _MAX_RATE_LIMIT_DELAY_SECONDS * 1000:
-            return _MAX_RATE_LIMIT_DELAY_SECONDS + 1
-        return max(0.0, retry_after_ms / 1000)
+        return max(0.0, min(retry_after_ms, _MAX_RETRY_AFTER_MS) / 1000)
     return 0.0
 
 

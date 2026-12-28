@@ -12,7 +12,7 @@ Unless a section says otherwise, the same tools are available in local stdio mod
 | --- | --- |
 | [Session and rooms](#session-and-rooms) | `matrix_whoami`, `matrix_list_rooms`, `matrix_get_room_info`, `matrix_set_room_name`, `matrix_set_room_topic`, `matrix_set_room_avatar`, `matrix_get_space_hierarchy`, `matrix_list_space_children`, `matrix_create_space`, `matrix_add_space_child`, `matrix_remove_space_child` |
 | [Reading](#reading) | `matrix_read_room_recent`, `matrix_read_thread`, `matrix_list_threads`, `matrix_get_thread_notifications`, `matrix_read_history`, `matrix_get_event_context`, `matrix_search_messages`, `matrix_get_reactions`, `matrix_get_read_receipts` |
-| [Writing](#writing) | `matrix_send_message`, `matrix_reply`, `matrix_react`, `matrix_edit_message`, `matrix_redact_event`, `matrix_set_thread_name`, `matrix_set_thread_done`, `matrix_set_thread_notifications`, `matrix_pin_message`, `matrix_unpin_message` |
+| [Writing](#writing) | `matrix_send_message`, `matrix_reply`, `matrix_react`, `matrix_edit_message`, `matrix_redact_event`, `matrix_move_messages`, `matrix_set_thread_name`, `matrix_set_thread_done`, `matrix_set_thread_notifications`, `matrix_pin_message`, `matrix_unpin_message` |
 | [Membership](#membership) | `matrix_list_room_members`, `matrix_search_users`, `matrix_invite_user`, `matrix_list_invitations`, `matrix_join_room`, `matrix_leave_room`, `matrix_create_room`, `matrix_create_dm` |
 | [Moderation](#moderation) | `matrix_get_power_levels`, `matrix_set_power_level`, `matrix_kick_user`, `matrix_ban_user`, `matrix_unban_user` |
 | [Profiles](#profiles) | `matrix_get_profile`, `matrix_set_display_name`, `matrix_set_avatar` |
@@ -303,6 +303,26 @@ Redacting your reaction removes it.
 
 Event writes accept an optional `transaction_id`, so a client can retry the same intended operation without posting it twice.
 Reuse a transaction ID only for an identical operation.
+
+### Move Messages
+
+```text
+matrix_move_messages(room_id="!old:example.com", event_ids=["$one", "$two"], to_room_id="!new:example.com")
+matrix_move_messages(room_id="!old:example.com", event_ids=["$one"], to_room_id="!old:example.com", to_thread_id="$root")
+matrix_move_messages(room_id="!old:example.com", thread_id="$root", to_room_id="!new:example.com")
+```
+
+Matrix cannot move a message, so each one is sent again in the new place by the connected user and then deleted in the old one.
+The copy says who wrote it and when in `app.kite.moved_from`, as the Kite client does; other clients show it as a message of the connected user.
+
+- Pass `event_ids`, or `thread_id` (its first message) for a whole thread. `to_thread_id` is an existing thread; without it, or with `main`, messages go to the main timeline.
+- Replies come along with the first message of their thread, in the latest edited version. Reactions do not. A thread that stays one of its own keeps its name and "done" mark.
+- Nothing is sent when something cannot be moved: polls, live locations, messages this device cannot decrypt, more than 200 messages, or messages of others without the right to delete them.
+- Encrypted messages, and files with their keys, move between encrypted rooms. Into an unencrypted room they move only with `allow_unencrypted=true`, because its server can read them there.
+- An original is deleted only after its copy was read back from the homeserver.
+
+The result lists the copies. If the move stopped halfway, `complete` is false, `error` says why, `not_moved` has what is only in the old place, and `original_deleted: false` marks a message that is in both.
+Repeat the same call soon to go on without duplicates: it uses the same transaction IDs, which homeservers remember for a limited time.
 
 ### Pins
 

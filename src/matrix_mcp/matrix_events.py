@@ -380,7 +380,7 @@ class MatrixEvents:
         results = []
         for hit in hits:
             raw = _mapping_field(hit, "result", required=True)
-            if _is_redacted(raw):
+            if is_redacted(raw):
                 continue
             result_room = raw.get("room_id", room_id)
             if not isinstance(result_room, str) or not result_room:
@@ -508,20 +508,28 @@ class MatrixEvents:
             _LOGGER.info("a thread's marks could not be read: %s", exc)
             return None
 
-    async def set_thread_name(self, room_id: str, thread_id: str, name: str) -> str:
+    async def set_thread_name(
+        self, room_id: str, thread_id: str, name: str, *, transaction_id: str | None = None
+    ) -> str:
         """Name a thread; an empty name removes it."""
-        starter = await self._thread_starter(room_id, thread_id)
+        starter = await self.thread_starter(room_id, thread_id)
         if not await may_name(self.http, room_id, starter=starter, user_id=self.http.user_id):
             msg = "Only whoever started the thread, or a moderator, can name it"
             raise ValueError(msg)
-        return await self._mark(room_id, NAME_TYPES[0], thread_id, {"name": clean_name(name)})
+        content = mark_content(NAME_TYPES[0], thread_id, {"name": clean_name(name)})
+        return await self._mark(room_id, NAME_TYPES[0], content, transaction_id)
 
-    async def set_thread_done(self, room_id: str, thread_id: str, *, done: bool) -> str:
-        await self._thread_starter(room_id, thread_id)
-        return await self._mark(room_id, DONE_TYPE, thread_id, {"done": done})
+    async def set_thread_done(
+        self, room_id: str, thread_id: str, *, done: bool, transaction_id: str | None = None
+    ) -> str:
+        await self.thread_starter(room_id, thread_id)
+        content = mark_content(DONE_TYPE, thread_id, {"done": done})
+        return await self._mark(room_id, DONE_TYPE, content, transaction_id)
 
-    async def _mark(self, room_id: str, kind: str, thread_id: str, fields: dict[str, Any]) -> str:
-        event_id = await self.send(room_id, kind, mark_content(kind, thread_id, fields))
+    async def _mark(
+        self, room_id: str, kind: str, content: dict[str, Any], transaction_id: str | None
+    ) -> str:
+        event_id = await self.send(room_id, kind, content, transaction_id=transaction_id)
         try:
             await keep_quiet(self.http)
         except RuntimeError as exc:  # The mark itself is there.
@@ -529,7 +537,7 @@ class MatrixEvents:
         return event_id
 
     async def thread_notifications(self, room_id: str, thread_id: str) -> ThreadNotifications:
-        await self._thread_starter(room_id, thread_id)
+        await self.thread_starter(room_id, thread_id)
         return ThreadNotifications(
             thread_id=thread_id, mode=await thread_mode(self.http, thread_id)
         )
@@ -537,14 +545,14 @@ class MatrixEvents:
     async def set_thread_notifications(
         self, room_id: str, thread_id: str, mode: ThreadMode
     ) -> ThreadNotifications:
-        await self._thread_starter(room_id, thread_id)
+        await self.thread_starter(room_id, thread_id)
         return ThreadNotifications(
             thread_id=thread_id, mode=await set_thread_mode(self.http, thread_id, mode)
         )
 
-    async def _thread_starter(self, room_id: str, thread_id: str) -> str:
+    async def thread_starter(self, room_id: str, thread_id: str) -> str:
         """Who wrote the thread's first message; ValueError when the ID is not one of those."""
-        root = await self._fetch_event(room_id, thread_id)
+        root = await self.fetch_event(room_id, thread_id)
         parent = _relationship_id(root, "m.thread")
         if parent is not None:
             msg = f"That message is a reply in a thread; pass the thread's first message: {parent}"
@@ -572,7 +580,7 @@ class MatrixEvents:
             _require_page_bound(chunk, page_limit)
             decrypted, _ = await self.decrypt_raw(room_id, chunk)
             for raw, readable in zip(chunk, decrypted, strict=True):
-                if _is_redacted(raw):
+                if is_redacted(raw):
                     continue
                 sender = _optional_string(raw.get("sender"))
                 relation = _reaction_relation(raw, readable)
@@ -607,7 +615,7 @@ class MatrixEvents:
         quote_matrix_id(event_id, sigil="$", label="event ID")
         transaction = _transaction_path(transaction_id)
         _validate_body(body)
-        target = await self._fetch_event(room_id, event_id)
+        target = await self.fetch_event(room_id, event_id)
         relation: dict[str, Any] = {"m.in_reply_to": {"event_id": event_id}}
         thread_id = _relationship_id(target, "m.thread")
         if thread_id is not None:
@@ -664,9 +672,9 @@ class MatrixEvents:
         quote_matrix_id(event_id, sigil="$", label="event ID")
         transaction = _transaction_path(transaction_id)
         _validate_body(body)
-        target = await self._fetch_event(room_id, event_id)
+        target = await self.fetch_event(room_id, event_id)
         _require_own_event(target, self.http.user_id)
-        if _is_redacted(target):
+        if is_redacted(target):
             msg = "Cannot edit a redacted Matrix event"
             raise ValueError(msg)
         target = await self._decrypted_target(room_id, target)
@@ -698,9 +706,21 @@ class MatrixEvents:
     ) -> str:
         quote_matrix_id(room_id, sigil="!", label="room ID")
         quote_matrix_id(event_id, sigil="$", label="event ID")
-        transaction = _transaction_path(transaction_id)
-        target = await self._fetch_event(room_id, event_id)
+        _transaction_path(transaction_id)
+        target = await self.fetch_event(room_id, event_id)
         _require_own_event(target, self.http.user_id)
+        return await self.delete(room_id, event_id, reason=reason, transaction_id=transaction_id)
+
+    async def delete(
+        self,
+        room_id: str,
+        event_id: str,
+        *,
+        reason: str | None = None,
+        transaction_id: str | None = None,
+    ) -> str:
+        """Redact an event, whoever sent it: the caller has to check that this is wanted."""
+        transaction = _transaction_path(transaction_id)
         content: dict[str, object] = {}
         if reason is not None:
             content["reason"] = reason
@@ -713,7 +733,7 @@ class MatrixEvents:
         )
         return _required_string(payload, "event_id", context="Matrix redact response")
 
-    async def _fetch_event(self, room_id: str, event_id: str) -> dict[str, Any]:
+    async def fetch_event(self, room_id: str, event_id: str) -> dict[str, Any]:
         room = quote_matrix_id(room_id, sigil="!", label="room ID")
         event = quote_matrix_id(event_id, sigil="$", label="event ID")
         payload = await self.http.json(
@@ -743,8 +763,8 @@ class MatrixEvents:
 
     async def attachment(self, room_id: str, event_id: str) -> EventAttachment:
         """Read a message's attachment, including decryption info for encrypted media."""
-        target = await self._fetch_event(room_id, event_id)
-        if _is_redacted(target):
+        target = await self.fetch_event(room_id, event_id)
+        if is_redacted(target):
             msg = "Matrix event was redacted"
             raise ValueError(msg)
         target = await self._decrypted_target(room_id, target)
@@ -775,7 +795,7 @@ class MatrixEvents:
             if raw.get("type") != "m.room.encrypted":
                 events.append(raw)
                 continue
-            if _is_redacted(raw):
+            if is_redacted(raw):
                 result = DecryptedEvent(raw)
             elif self.crypto is None:
                 result = DecryptedEvent(raw, E2EE_UNSUPPORTED)
@@ -863,10 +883,10 @@ class MatrixEvents:
         valid = [
             replacement
             for replacement in candidates
-            if _valid_replacement(room_id, raw, replacement)
+            if valid_replacement(room_id, raw, replacement)
         ]
         if valid:
-            return _apply_replacement(original, max(valid, key=_replacement_order)), False
+            return _apply_replacement(original, max(valid, key=replacement_order)), False
         if not bundle_present:
             return original, False
         recovered, truncated = await self._replacement_relations(
@@ -877,11 +897,11 @@ class MatrixEvents:
         valid = [
             replacement
             for replacement in trusted_replacements(recovered, original_encrypted=is_decrypted(raw))
-            if _valid_replacement(room_id, raw, replacement)
+            if valid_replacement(room_id, raw, replacement)
         ]
         if not valid:
             return original, truncated
-        latest = max(valid, key=_replacement_order)
+        latest = max(valid, key=replacement_order)
         return _apply_replacement(original, latest), truncated
 
     async def _replacement_relations(
@@ -963,7 +983,7 @@ def normalize_timeline_event(
     candidate = replacement
     if candidate is None:
         candidate, _ = _bundled_replacement(raw)
-    if candidate is not None and _valid_replacement(room_id, raw, candidate):
+    if candidate is not None and valid_replacement(room_id, raw, candidate):
         return _apply_replacement(original, candidate)
     return original
 
@@ -972,7 +992,7 @@ def _timeline_event(raw: dict[str, Any]) -> TimelineEvent:
     event_id = _required_string(raw, "event_id", context="Matrix event")
     sender = _required_string(raw, "sender", context="Matrix event")
     event_type = _required_string(raw, "type", context="Matrix event")
-    redacted = _is_redacted(raw)
+    redacted = is_redacted(raw)
     content = _mapping_field(raw, "content", required=True)
     msgtype = _optional_string(content.get("msgtype"))
     body = None if redacted else _optional_string(content.get("body"))
@@ -1062,8 +1082,8 @@ def _replacement_map(raw_events: list[dict[str, Any]]) -> dict[str, list[dict[st
     return replacements
 
 
-def _valid_replacement(room_id: str, original: dict[str, Any], replacement: dict[str, Any]) -> bool:
-    if "state_key" in original or "state_key" in replacement or _is_redacted(replacement):
+def valid_replacement(room_id: str, original: dict[str, Any], replacement: dict[str, Any]) -> bool:
+    if "state_key" in original or "state_key" in replacement or is_redacted(replacement):
         return False
     content = replacement.get("content")
     if not isinstance(content, dict) or not isinstance(content.get("m.new_content"), dict):
@@ -1099,7 +1119,7 @@ def _apply_replacement(original: TimelineEvent, replacement: dict[str, Any]) -> 
     )
 
 
-def _replacement_order(raw: dict[str, Any]) -> tuple[int, str]:
+def replacement_order(raw: dict[str, Any]) -> tuple[int, str]:
     return cast("int", raw["origin_server_ts"]), cast("str", raw["event_id"])
 
 
@@ -1111,7 +1131,7 @@ def _is_replacement(raw: dict[str, Any]) -> bool:
     return isinstance(relation, dict) and relation.get("rel_type") == "m.replace"
 
 
-def _is_redacted(raw: dict[str, Any]) -> bool:
+def is_redacted(raw: dict[str, Any]) -> bool:
     unsigned = raw.get("unsigned")
     return isinstance(unsigned, dict) and isinstance(unsigned.get("redacted_because"), dict)
 
