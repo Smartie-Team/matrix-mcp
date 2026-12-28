@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -46,10 +46,14 @@ class FakeClient:
         self.olm = FakeOlm()
 
 
-def installed(tmp_path: Path) -> tuple[FakeClient, history.HistoryStore]:
-    client = FakeClient()
+def fake_client() -> Any:
+    return cast("Any", FakeClient())
+
+
+def installed(tmp_path: Path) -> tuple[Any, history.HistoryStore]:
+    client = fake_client()
     store = history.HistoryStore(tmp_path)
-    history.install(client, store)  # type: ignore[arg-type]
+    history.install(client, store)
     return client, store
 
 
@@ -122,6 +126,10 @@ class FakeHTTP:
         return None if self.visibility is None else {"history_visibility": self.visibility}
 
 
+def fake_http(visibility: str | Exception | None) -> Any:
+    return cast("Any", FakeHTTP(visibility))
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -138,12 +146,12 @@ def test_an_unreadable_visibility_is_not_taken_for_shared(
     session = OutboundGroupSession()
     client.olm.outbound_group_sessions["!r"] = session
     store.set_flag("!r", session.id, True)
-    http = FakeHTTP(failure)
-    asyncio.run(history.prepare_outbound(client, http, "!r"))  # type: ignore[arg-type]
+    http = fake_http(failure)
+    asyncio.run(history.prepare_outbound(client, http, "!r"))
     assert store.outbound["!r"] is False, "the next key is not marked shareable"
     assert "!r" not in client.olm.outbound_group_sessions, "and the shareable one is not reused"
     monkeypatch.setenv("MATRIX_MCP_SHARE_HISTORY_TO", r"@cc-.*:example\.org")
-    result = asyncio.run(history.share_history(client, http, "!r", USER, ["D"]))  # type: ignore[arg-type]
+    result = asyncio.run(history.share_history(client, http, "!r", USER, ["D"]))
     assert result["shared"] is False
     assert "unknown" in result["reason"]
 
@@ -156,14 +164,14 @@ def test_outbound_session_is_flagged_by_visibility_and_rotated_when_it_changes(
     session = OutboundGroupSession()
     olm.outbound_group_sessions["!r"] = session
     store.set_flag("!r", session.id, True)
-    asyncio.run(history.prepare_outbound(client, FakeHTTP("shared"), "!r"))  # type: ignore[arg-type]
+    asyncio.run(history.prepare_outbound(client, fake_http("shared"), "!r"))
     assert olm.outbound_group_sessions["!r"] is session and store.outbound["!r"] is True
-    asyncio.run(history.prepare_outbound(client, FakeHTTP("joined"), "!r"))  # type: ignore[arg-type]
+    asyncio.run(history.prepare_outbound(client, fake_http("joined"), "!r"))
     assert "!r" not in olm.outbound_group_sessions, (
         "rotated: the old key was shared under shared history"
     )
     assert store.outbound["!r"] is False
-    asyncio.run(history.prepare_outbound(client, FakeHTTP(None), "!new"))  # type: ignore[arg-type]
+    asyncio.run(history.prepare_outbound(client, fake_http(None), "!new"))
     assert store.outbound["!new"] is True, "no state event: the spec's default, shared"
 
 
@@ -327,16 +335,16 @@ def test_recipients_and_sharers_come_from_the_environment(monkeypatch: pytest.Mo
 def test_share_history_refuses_outside_its_recipients(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MATRIX_MCP_SHARE_HISTORY_TO", r"@cc-.*:x")
     result = asyncio.run(
-        history.share_history(FakeClient(), FakeHTTP("shared"), "!r", "@mk:x", ["D"])
-    )  # type: ignore[arg-type]
+        history.share_history(fake_client(), fake_http("shared"), "!r", "@mk:x", ["D"])
+    )
     assert result["shared"] is False and "not a user" in result["reason"]
     monkeypatch.delenv("MATRIX_MCP_SHARE_HISTORY_TO")
     assert (
-        asyncio.run(history.share_history(FakeClient(), FakeHTTP("shared"), "!r", USER, ["D"]))[
+        asyncio.run(history.share_history(fake_client(), fake_http("shared"), "!r", USER, ["D"]))[
             "shared"
         ]
         is False
-    )  # type: ignore[arg-type]
+    )
 
 
 def test_share_history_refuses_unshared_history(
@@ -345,7 +353,9 @@ def test_share_history_refuses_unshared_history(
     monkeypatch.setenv("MATRIX_MCP_SHARE_HISTORY_TO", r"@cc-.*:example\.org")
     client, _ = installed(tmp_path)
     for visibility in ("joined", "invited"):
-        result = asyncio.run(history.share_history(client, FakeHTTP(visibility), "!r", USER, ["D"]))  # type: ignore[arg-type]
+        result = asyncio.run(
+            history.share_history(client, fake_http(visibility), "!r", USER, ["D"])
+        )
         assert result == {
             "shared": False,
             "reason": f"the room's history visibility is {visibility}, not shared",
