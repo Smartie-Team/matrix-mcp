@@ -14,6 +14,7 @@ from matrix_mcp.matrix_events import (  # noqa: TC001
     MatrixEvents,
     ReactionSummary,
     SearchPage,
+    ThreadNotifications,
     ThreadPage,
 )
 from matrix_mcp.matrix_media import (
@@ -35,6 +36,8 @@ from matrix_mcp.matrix_rooms import (  # noqa: TC001
     SpaceHierarchy,
     UnreadPage,
 )
+from matrix_mcp.push_rules import ThreadMode  # noqa: TC001
+from matrix_mcp.thread_marks import LONGEST_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -245,8 +248,9 @@ class ConversationTools:
         limit: Annotated[int, Field(ge=1, le=50)] = 20,
         before: Cursor | None = None,
     ) -> ThreadPage:
-        """List a room's threads, newest first, with reply counts and latest replies.
+        """List a room's threads, newest first, with names, reply counts and latest replies.
 
+        marks has the name given to a thread and whether it is done.
         Pass next_batch unchanged as before for older threads; read one with matrix_read_thread.
         """
         async with self.client() as client:
@@ -256,6 +260,55 @@ class ConversationTools:
                 limit=limit,
                 before=before,
             )
+
+    async def matrix_set_thread_name(
+        self,
+        room_id: RoomID,
+        thread_id: EventID,
+        name: Annotated[str, Field(max_length=LONGEST_NAME)],
+    ) -> EventActionResult:
+        """Name a thread only when explicitly requested; an empty name removes the name.
+
+        thread_id is the thread's first message. Whoever wrote that message, and moderators, can
+        name it. Clients that know thread names (MSC4558), such as Kite, show it.
+        """
+        async with self.client() as client:
+            result = await client.events.set_thread_name(room_id, thread_id, name)
+        return EventActionResult(event_id=result)
+
+    async def matrix_set_thread_done(
+        self,
+        room_id: RoomID,
+        thread_id: EventID,
+        done: bool = True,  # noqa: FBT001, FBT002 - MCP exposes a named flag.
+    ) -> EventActionResult:
+        """Mark a thread as done, or open it again with done=false, only when requested.
+
+        thread_id is the thread's first message. It is a mark that Kite shows, not a lock: people
+        can still write there, and a new message does not open the thread again.
+        """
+        async with self.client() as client:
+            result = await client.events.set_thread_done(room_id, thread_id, done=done)
+        return EventActionResult(event_id=result)
+
+    async def matrix_get_thread_notifications(
+        self, room_id: RoomID, thread_id: EventID
+    ) -> ThreadNotifications:
+        """Read what the connected user's devices are notified about in one thread."""
+        async with self.client() as client:
+            return await client.events.thread_notifications(room_id, thread_id)
+
+    async def matrix_set_thread_notifications(
+        self, room_id: RoomID, thread_id: EventID, mode: ThreadMode
+    ) -> ThreadNotifications:
+        """Choose what the connected user is notified about in one thread, only when requested.
+
+        all: every reply; mentions: only mentions; off: nothing; default: the same as the room.
+        These are the account's push rules: they change notifications and unread counts on all
+        its devices, not which messages a live session receives.
+        """
+        async with self.client() as client:
+            return await client.events.set_thread_notifications(room_id, thread_id, mode)
 
     async def matrix_get_reactions(
         self,
@@ -582,6 +635,7 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         "matrix_get_event_context",
         "matrix_search_messages",
         "matrix_list_threads",
+        "matrix_get_thread_notifications",
         "matrix_get_reactions",
         "matrix_get_read_receipts",
         "matrix_get_space_hierarchy",
@@ -594,6 +648,9 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         server.tool(getattr(tools, name), annotations={"readOnlyHint": True})
 
     idempotent = {
+        "matrix_set_thread_name",
+        "matrix_set_thread_done",
+        "matrix_set_thread_notifications",
         "matrix_mark_read",
         "matrix_pin_message",
         "matrix_unpin_message",
@@ -605,6 +662,9 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
     nondestructive = (
         "matrix_reply",
         "matrix_react",
+        "matrix_set_thread_name",
+        "matrix_set_thread_done",
+        "matrix_set_thread_notifications",
         "matrix_join_room",
         "matrix_create_room",
         "matrix_create_space",

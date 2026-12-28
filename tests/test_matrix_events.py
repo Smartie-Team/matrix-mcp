@@ -216,6 +216,9 @@ async def test_history_preserves_cursor_and_attachment(
         "height": None,
         "duration_ms": None,
         "encrypted": False,
+        "voice": False,
+        "transcript": None,
+        "round_video": False,
     }
     assert endpoint.requests[0]["query"] == {
         "dir": "b",
@@ -1466,7 +1469,7 @@ async def test_threads_list_bundles_counts_latest_replies_and_cursor(
 
     page = await events.threads(ROOM, include="participated", limit=2, before="newer")
 
-    assert endpoint.requests[-1]["query"] == {
+    assert endpoint.requests[0]["query"] == {
         "include": "participated",
         "limit": "2",
         "from": "newer",
@@ -1521,7 +1524,7 @@ async def test_threads_decrypt_roots_and_latest_replies(
     ) == (None, True, MISSING_ROOM_KEY)
     assert thread.reply_count == 1
     assert crypto.decrypted == ["$root", "$latest"]
-    assert endpoint.requests[-1]["query"] == {"include": "all", "limit": "20"}
+    assert endpoint.requests[0]["query"] == {"include": "all", "limit": "20"}
 
 
 async def test_threads_enforce_page_bound(

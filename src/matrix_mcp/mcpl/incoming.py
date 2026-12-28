@@ -11,7 +11,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
+
+from matrix_mcp.kite import ClaimedAuthor, as_dict, forwarded_from, moved_from
 
 CHANNEL_PREFIX = "matrix:"
 # A thread's channel id starts with its room's, so `matrix:!room*` names a room and its threads.
@@ -56,6 +58,7 @@ class ReplyTarget:
     sender: str | None = None
     sender_name: str | None = None
     snippet: str | None = None
+    content: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,7 @@ class Attachment:
     path: str | None = None
     note: str | None = None  # why it was not saved
     voice: bool = False
+    round_video: bool = False
     image_base64: str | None = None
     transcript: str | None = None
 
@@ -89,11 +93,6 @@ class Incoming:
     attachment: Attachment | None = None
     encrypted: bool = False
     undecryptable: str | None = None
-
-
-def as_dict(value: object) -> dict[str, Any]:
-    """A JSON object from an event, or an empty one for anything else."""
-    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
 
 
 def channel_id(room_id: str, thread_id: str | None = None) -> str:
@@ -231,9 +230,41 @@ def _speaker(room: RoomInfo, sender: str, name: str) -> str:
     return f"[{_header_name(room.label)}] {who}"
 
 
+def _claims(content: dict[str, Any]) -> dict[str, ClaimedAuthor]:
+    """Whose message a moved or forwarded one is said to be, by metadata key."""
+    claims = {"movedFrom": moved_from(content), "forwardedFrom": forwarded_from(content)}
+    return {key: claim for key, claim in claims.items() if claim is not None}
+
+
+def _claims_text(content: dict[str, Any]) -> str:
+    """For the header: only the sender in front of it is real, these are the sender's words."""
+    text = ""
+    for key, claim in _claims(content).items():
+        who = _header_name(claim.name or claim.user_id or "someone")
+        if claim.user_id and claim.name and claim.name != claim.user_id:
+            who += f" ({_header_name(claim.user_id)})"
+        when = _claimed_time(claim.timestamp_ms)
+        how = "moved" if key == "movedFrom" else "forwarded"
+        text += f" [{how}; original author by the sender's unverified claim: {who}{when}]"
+    return text
+
+
+def _claimed_time(timestamp_ms: int | None) -> str:
+    if timestamp_ms is None:
+        return ""
+    try:
+        return f", {datetime.fromtimestamp(timestamp_ms // 1000, UTC).isoformat()}"
+    except (OverflowError, OSError, ValueError):
+        return ""  # No such time.
+
+
 def _attachment_text(attachment: Attachment) -> str:
     size = f", {attachment.size} bytes" if attachment.size is not None else ""
-    kind = "voice message" if attachment.voice else attachment.kind
+    kind = attachment.kind
+    if attachment.voice:
+        kind = "voice message"
+    elif attachment.round_video:
+        kind = "round video message"
     line = f"[{kind}: {attachment.filename} ({attachment.mimetype or 'unknown type'}{size})"
     line += (
         f" saved to {attachment.path}]" if attachment.path else f" not saved: {attachment.note}]"
@@ -262,12 +293,14 @@ def _message_text(room: RoomInfo, message: Incoming, body: str) -> str:
     if message.thread_id:
         name = f' "{message.thread_name}"' if message.thread_name else ""
         header += f" [thread {message.thread_id}{name}]"
+    header += _claims_text(message.content)
     if message.edit_of:
         header += f" [edit of message_id {message.edit_of}]"
     lines: list[str] = []
     if message.reply is not None:
         target = message.reply.sender_name or message.reply.sender or "a message"
         line = f"↳ in reply to {_header_name(target)} [message_id {message.reply.event_id}]"
+        line += _claims_text(message.reply.content)
         if message.reply.snippet:
             line += f': "{message.reply.snippet}"'
         lines.append(line)
@@ -275,7 +308,7 @@ def _message_text(room: RoomInfo, message: Incoming, body: str) -> str:
         text = f"[encrypted message this device cannot read: {message.undecryptable}]"
     elif message.attachment is not None:
         text = _attachment_text(message.attachment)
-        if body and body != message.attachment.filename:
+        if body and body not in {message.attachment.filename, message.attachment.transcript}:
             text = f"{body}\n{text}"  # the caption
     else:
         text = f"* {body}" if message.msgtype == "m.emote" else body
@@ -355,6 +388,16 @@ def build_message(
         "attachmentPath": attachment.path if attachment else None,
     }
     metadata.update({k: v for k, v in optional.items() if v})
+    if attachment is not None and attachment.round_video:
+        metadata["roundVideo"] = True
+    for key, claim in _claims(message.content).items():
+        claimed = {
+            "userId": claim.user_id,
+            "name": claim.name,
+            "timestampMs": claim.timestamp_ms,
+            "verified": False,
+        }
+        metadata[key] = {k: v for k, v in claimed.items() if v is not None}
     if raw_content:
         metadata.update(_raw(message, body))
     result = _base(

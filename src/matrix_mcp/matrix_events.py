@@ -1,18 +1,42 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from matrix_mcp.e2ee import E2EE_UNSUPPORTED, DecryptedEvent
+from matrix_mcp.kite import (
+    ClaimedAuthor,
+    Transcript,
+    forwarded_from,
+    is_round_video,
+    is_voice,
+    moved_from,
+    transcript_of,
+)
 from matrix_mcp.matrix_formatting import build_edit_message_content, build_text_message_content
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id, quote_transaction_id
 from matrix_mcp.matrix_media import EventAttachment
+from matrix_mcp.push_rules import ThreadMode, set_thread_mode, thread_mode
+from matrix_mcp.thread_marks import (
+    DONE_TYPE,
+    MARK_TYPES,
+    NAME_TYPES,
+    ThreadMarks,
+    clean_name,
+    keep_quiet,
+    mark_content,
+    may_name,
+    read_marks,
+)
 
 if TYPE_CHECKING:
     from matrix_mcp.e2ee import RoomCrypto
 
+_LOGGER = logging.getLogger(__name__)
 _MAX_HISTORY_LIMIT = 100
 _MAX_CONTEXT_LIMIT = 50
 _RELATION_PAGE_LIMIT = 50
@@ -25,6 +49,8 @@ _MAX_SEARCH_LIMIT = 50
 _MAX_THREAD_LIMIT = 50
 _MAX_REACTION_SCAN = 500
 _REACTION_PAGE_LIMIT = 100
+_MARKS_AT_ONCE = 4
+_SEALED_NON_MESSAGES = frozenset({"m.annotation", *MARK_TYPES})
 
 
 class MediaMetadata(BaseModel):
@@ -43,6 +69,14 @@ class MediaMetadata(BaseModel):
             "End-to-end encrypted attachment; pass room_id and event_id to "
             "matrix_download_media to decrypt it."
         ),
+    )
+    voice: bool = Field(default=False, description="A voice message.")
+    transcript: Transcript | None = Field(
+        default=None,
+        description="The text of a voice message, when its sender's client sent it with the words.",
+    )
+    round_video: bool = Field(
+        default=False, description="A video message, shown as a circle (Kite)."
     )
 
 
@@ -70,7 +104,21 @@ class TimelineEvent(BaseModel):
             "'missing room key': this device never received the message's key."
         ),
     )
-    # Relations stay readable on undecryptable events; used to tell reactions apart.
+    moved_from: ClaimedAuthor | None = Field(
+        default=None,
+        description=(
+            "Set on a message that was moved here (Kite): who wrote the original, as the sender, "
+            "who moved it, claims."
+        ),
+    )
+    forwarded_from: ClaimedAuthor | None = Field(
+        default=None,
+        description=(
+            "Set on a forwarded message (Kite): who wrote the original, as the sender, who "
+            "forwarded it, claims."
+        ),
+    )
+    # Relations stay readable on undecryptable events; used to tell reactions and marks apart.
     relation_type: str | None = Field(default=None, exclude=True)
 
 
@@ -143,6 +191,10 @@ class ThreadSummary(BaseModel):
     participated: bool | None = Field(
         default=None, description="Whether the connected user has posted in the thread."
     )
+    marks: ThreadMarks | None = Field(
+        default=None,
+        description="The thread's name and done mark; null when they could not be read.",
+    )
 
 
 class ThreadPage(BaseModel):
@@ -173,6 +225,13 @@ class ReactionSummary(BaseModel):
     truncated: bool = Field(
         default=False, description="Whether more reactions may exist beyond the scanned limit."
     )
+
+
+class ThreadNotifications(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    thread_id: str
+    mode: ThreadMode
 
 
 class MatrixEvents:
@@ -266,7 +325,7 @@ class MatrixEvents:
             relation_budget=relation_budget,
         )
         return EventContext(
-            event=mark_encryption(center, encryption),
+            event=mark_encryption(_with_word_times(center), encryption),
             events_before=[mark_encryption(event, encryption) for event in events_before],
             events_after=[mark_encryption(event, encryption) for event in events_after],
             start=_optional_string_field(payload, "start"),
@@ -396,7 +455,7 @@ class MatrixEvents:
         decrypted_roots, decrypted_latest = decrypted[: len(roots)], iter(decrypted[len(roots) :])
         # Resolve edits like history does, so agents never act on text already corrected.
         relation_budget = _RelationFetchBudget()
-        threads = []
+        summaries = []
         truncated = False
         for root, bundle, latest in zip(decrypted_roots, bundles, latest_events, strict=True):
             latest_reply = None
@@ -411,7 +470,7 @@ class MatrixEvents:
             )
             truncated = truncated or root_truncated
             participated = bundle.get("current_user_participated")
-            threads.append(
+            summaries.append(
                 ThreadSummary(
                     root=mark_encryption(root_event, encryption),
                     reply_count=_optional_integer(bundle.get("count")),
@@ -419,11 +478,78 @@ class MatrixEvents:
                     participated=participated if isinstance(participated, bool) else None,
                 )
             )
+        at_once = asyncio.Semaphore(_MARKS_AT_ONCE)
+
+        async def marked(summary: ThreadSummary) -> ThreadSummary:
+            async with at_once:
+                marks = await self.thread_marks(
+                    room_id, summary.root.event_id, starter=summary.root.sender
+                )
+            return summary.model_copy(update={"marks": marks})
+
         return ThreadPage(
-            threads=threads,
+            threads=list(await asyncio.gather(*(marked(summary) for summary in summaries))),
             next_batch=_optional_string_field(payload, "next_batch"),
             edit_resolution_truncated=truncated,
         )
+
+    async def thread_marks(
+        self, room_id: str, thread_id: str, *, starter: str | None
+    ) -> ThreadMarks | None:
+        """A thread's name and done mark; None when the server cannot tell for now."""
+
+        async def decrypt(raw: dict[str, Any]) -> dict[str, Any]:
+            [readable], _ = await self.decrypt_raw(room_id, [raw])
+            return readable
+
+        try:
+            return await read_marks(self.http, room_id, thread_id, starter=starter, decrypt=decrypt)
+        except RuntimeError as exc:
+            _LOGGER.info("a thread's marks could not be read: %s", exc)
+            return None
+
+    async def set_thread_name(self, room_id: str, thread_id: str, name: str) -> str:
+        """Name a thread; an empty name removes it."""
+        starter = await self._thread_starter(room_id, thread_id)
+        if not await may_name(self.http, room_id, starter=starter, user_id=self.http.user_id):
+            msg = "Only whoever started the thread, or a moderator, can name it"
+            raise ValueError(msg)
+        return await self._mark(room_id, NAME_TYPES[0], thread_id, {"name": clean_name(name)})
+
+    async def set_thread_done(self, room_id: str, thread_id: str, *, done: bool) -> str:
+        await self._thread_starter(room_id, thread_id)
+        return await self._mark(room_id, DONE_TYPE, thread_id, {"done": done})
+
+    async def _mark(self, room_id: str, kind: str, thread_id: str, fields: dict[str, Any]) -> str:
+        event_id = await self.send(room_id, kind, mark_content(kind, thread_id, fields))
+        try:
+            await keep_quiet(self.http)
+        except RuntimeError as exc:  # The mark itself is there.
+            _LOGGER.warning("thread marks could not be silenced: %s", exc)
+        return event_id
+
+    async def thread_notifications(self, room_id: str, thread_id: str) -> ThreadNotifications:
+        await self._thread_starter(room_id, thread_id)
+        return ThreadNotifications(
+            thread_id=thread_id, mode=await thread_mode(self.http, thread_id)
+        )
+
+    async def set_thread_notifications(
+        self, room_id: str, thread_id: str, mode: ThreadMode
+    ) -> ThreadNotifications:
+        await self._thread_starter(room_id, thread_id)
+        return ThreadNotifications(
+            thread_id=thread_id, mode=await set_thread_mode(self.http, thread_id, mode)
+        )
+
+    async def _thread_starter(self, room_id: str, thread_id: str) -> str:
+        """Who wrote the thread's first message; ValueError when the ID is not one of those."""
+        root = await self._fetch_event(room_id, thread_id)
+        parent = _relationship_id(root, "m.thread")
+        if parent is not None:
+            msg = f"That message is a reply in a thread; pass the thread's first message: {parent}"
+            raise ValueError(msg)
+        return cast("str", root["sender"])
 
     async def reactions(self, room_id: str, event_id: str, *, limit: int = 200) -> ReactionSummary:
         """Count reactions on an event by key, scanning at most limit reaction events."""
@@ -867,6 +993,8 @@ def _timeline_event(raw: dict[str, Any]) -> TimelineEvent:
         reply_to=_nested_event_id(relation, "m.in_reply_to"),
         relation_type=_optional_string(relation.get("rel_type")),
         media=None if redacted else _media_metadata(content, msgtype),
+        moved_from=None if redacted else moved_from(content),
+        forwarded_from=None if redacted else forwarded_from(content),
         redacted=redacted,
     )
 
@@ -894,7 +1022,24 @@ def _media_metadata(content: dict[str, Any], msgtype: str | None) -> MediaMetada
         height=_optional_integer(info.get("h")),
         duration_ms=_optional_integer(info.get("duration")),
         encrypted=encrypted,
+        voice=is_voice(content),
+        transcript=transcript_of(content),
+        round_video=is_round_video(content),
     )
+
+
+def is_sealed_non_message(event: TimelineEvent) -> bool:
+    """An unreadable event whose relation tells that it is a reaction or a mark on a thread."""
+    return event.type == "m.room.encrypted" and event.relation_type in _SEALED_NON_MESSAGES
+
+
+def _with_word_times(event: TimelineEvent) -> TimelineEvent:
+    if event.media is None or event.media.transcript is None:
+        return event
+    transcript = event.media.transcript
+    transcript = transcript.model_copy(update={"words_ms": transcript.words})
+    media = event.media.model_copy(update={"transcript": transcript})
+    return event.model_copy(update={"media": media})
 
 
 def _bundled_replacement(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:

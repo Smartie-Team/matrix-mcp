@@ -12,9 +12,9 @@ import anyio
 
 from matrix_mcp.config import MatrixMCPConfig
 from matrix_mcp.e2ee import MatrixE2EE
+from matrix_mcp.kite import as_dict
 from matrix_mcp.matrix_client import MatrixAPIClient, NioMatrixDriver
 from matrix_mcp.mcpl.handlers import ChannelHandlers
-from matrix_mcp.mcpl.incoming import as_dict
 from matrix_mcp.mcpl.listener import MatrixListener, save_attachment
 from matrix_mcp.mcpl.policy import INCOMING, Grant, manifest, speaks_0_5
 from matrix_mcp.mcpl.protocol import McplConnection, run_fastmcp_stdio

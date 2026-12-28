@@ -35,11 +35,13 @@ from matrix_mcp.config import MatrixMCPConfig
 from matrix_mcp.e2ee import MatrixE2EE, shared_session
 from matrix_mcp.http_headers import resolve_http_headers
 from matrix_mcp.id_state import MatrixIdStore
+from matrix_mcp.kite import TRANSCRIPT, ClaimedAuthor, Word
 from matrix_mcp.matrix_events import (
     MatrixEvents,
     MediaMetadata,
     TimelineEvent,
     is_decrypted,
+    is_sealed_non_message,
     mark_encryption,
     normalize_timeline_event,
     trusted_replacements,
@@ -49,6 +51,7 @@ from matrix_mcp.matrix_http import MatrixHTTP
 from matrix_mcp.matrix_media import MatrixMedia
 from matrix_mcp.matrix_moderation import MatrixModeration
 from matrix_mcp.matrix_rooms import MatrixRooms
+from matrix_mcp.thread_marks import ThreadMarks  # noqa: TC001 - Pydantic resolves it at runtime.
 from matrix_mcp.tls import default_ssl_context
 
 if TYPE_CHECKING:
@@ -142,6 +145,20 @@ class MatrixEvent(BaseModel):
             "'missing room key': this device never received the message's key."
         ),
     )
+    moved_from: ClaimedAuthor | None = Field(
+        default=None,
+        description="A moved message (Kite): its author, as the sender, who moved it, claims.",
+    )
+    forwarded_from: ClaimedAuthor | None = Field(
+        default=None,
+        description=(
+            "A forwarded message (Kite): its author, as the sender, who forwarded it, claims."
+        ),
+    )
+    thread_marks: ThreadMarks | None = Field(
+        default=None,
+        description="Only on the first message of a thread that was read: its name and done mark.",
+    )
 
 
 class MatrixDriver(Protocol):
@@ -195,6 +212,8 @@ class MatrixDriver(Protocol):
         filename: str | None = None,
         content_type: str | None = None,
         voice: bool = False,
+        caption: str | None = None,
+        words_ms: list[Word] | None = None,
     ) -> str: ...
 
 
@@ -497,6 +516,9 @@ class NioMatrixDriver:
             event = _event_from_timeline(mark_encryption(timeline, encryption))
             if is_reply and event.thread_id is None:
                 event = event.model_copy(update={"thread_id": thread_id})
+            if not is_reply:
+                marks = await self.events.thread_marks(room_id, thread_id, starter=event.sender)
+                event = event.model_copy(update={"thread_marks": marks})
             events.append(event)
         return sorted(events, key=_event_sort_key)
 
@@ -576,6 +598,8 @@ class NioMatrixDriver:
         filename: str | None = None,
         content_type: str | None = None,
         voice: bool = False,
+        caption: str | None = None,
+        words_ms: list[Word] | None = None,
     ) -> str:
         path = await AsyncPath(file_path).expanduser()
         display_name = filename or path.name
@@ -607,6 +631,8 @@ class NioMatrixDriver:
                 duration_ms=await asyncio.to_thread(ogg_opus_duration_ms, str(path))
                 if voice
                 else None,
+                caption=caption,
+                words_ms=words_ms,
             )
             return await self.events.send(room_id, "m.room.message", content)
         msg = f"Matrix media upload failed: {upload_response}"
@@ -724,7 +750,7 @@ class MatrixAPIClient:
             events = [
                 _event_from_timeline(event)
                 for event in page.events
-                if event.type in _THREAD_MESSAGE_TYPES and not _is_sealed_reaction(event)
+                if event.type in _THREAD_MESSAGE_TYPES and not is_sealed_non_message(event)
             ]
         else:
             events = await self._driver.read_room_recent(resolved_room_id, limit=limit)
@@ -762,6 +788,8 @@ class MatrixAPIClient:
         filename: str | None = None,
         content_type: str | None = None,
         voice: bool = False,
+        caption: str | None = None,
+        words_ms: list[Word] | None = None,
     ) -> str:
         return await self._driver.send_file(
             self.resolve_room(room_id),
@@ -769,7 +797,7 @@ class MatrixAPIClient:
             thread_id=self._resolve_optional_event(thread_id),
             filename=filename,
             content_type=content_type,
-            **({"voice": True} if voice else {}),
+            **_voice_arguments(voice=voice, caption=caption, words_ms=words_ms),
         )
 
     def _with_room_ref[RoomT: MatrixRoom](self, room: RoomT) -> RoomT:
@@ -811,6 +839,14 @@ class MatrixAPIClient:
             return value
         msg = f"The configured Matrix driver does not support {name} operations"
         raise RuntimeError(msg)
+
+
+def _voice_arguments(
+    *, voice: bool, caption: str | None, words_ms: list[Word] | None
+) -> dict[str, Any]:
+    """Only what was given: drivers written before voice messages do not know these."""
+    given = {"voice": voice or None, "caption": caption, "words_ms": words_ms}
+    return {name: value for name, value in given.items() if value is not None}
 
 
 async def _optional[T](awaitable: Awaitable[T]) -> T | None:
@@ -902,11 +938,9 @@ def _event_from_timeline(event: TimelineEvent) -> MatrixEvent:
         redacted=event.redacted,
         encrypted=event.encrypted,
         decryption_error=event.decryption_error,
+        moved_from=event.moved_from,
+        forwarded_from=event.forwarded_from,
     )
-
-
-def _is_sealed_reaction(event: TimelineEvent) -> bool:
-    return event.type == "m.room.encrypted" and event.relation_type == "m.annotation"
 
 
 def _event_sort_key(event: MatrixEvent) -> tuple[int, str]:
@@ -923,11 +957,13 @@ def _file_message_content(  # noqa: PLR0913 - Matrix attachment metadata.
     encryption: dict[str, Any] | None = None,
     voice: bool = False,
     duration_ms: int | None = None,
+    caption: str | None = None,
+    words_ms: list[Word] | None = None,
 ) -> dict[str, object]:
     media_type = content_type.split("/", 1)[0].lower()
     info: dict[str, object] = {"mimetype": content_type, "size": size}
     content: dict[str, object] = {
-        "body": filename,
+        "body": caption or filename,
         "filename": filename,
         "info": info,
         # Clients render images, audio and video inline only with their own msgtype.
@@ -942,6 +978,8 @@ def _file_message_content(  # noqa: PLR0913 - Matrix attachment metadata.
         )
         if duration_ms is not None:
             info["duration"] = duration_ms
+        if words_ms:
+            content[TRANSCRIPT] = {"words_ms": words_ms}
     if encryption is None:
         content["url"] = content_uri
     else:
