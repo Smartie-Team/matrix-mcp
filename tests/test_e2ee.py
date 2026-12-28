@@ -752,9 +752,15 @@ def test_undelivered_devices_lists_reachable_devices_missing_the_room_key() -> N
 
     devices = {
         "@alice:example.com": [device(DEVICE, "own"), device("PHONE", "phone")],
-        "@bob:example.com": [device("LAPTOP", "laptop"), device("OLD", "no-session")],
+        # Bob's device shares our device ID; device IDs are per user, so it still counts.
+        "@bob:example.com": [
+            device("LAPTOP", "laptop"),
+            device("OLD", "no-session"),
+            device(DEVICE, "bob-same-id"),
+        ],
     }
     olm = SimpleNamespace(
+        user_id="@alice:example.com",
         device_id=DEVICE,
         device_store=SimpleNamespace(active_user_devices=lambda user: devices[user]),
         session_store=SimpleNamespace(get=lambda curve: None if curve == "no-session" else curve),
@@ -767,7 +773,7 @@ def test_undelivered_devices_lists_reachable_devices_missing_the_room_key() -> N
         {("@alice:example.com", "PHONE")},
     )
 
-    assert missing == {("@bob:example.com", "LAPTOP")}
+    assert missing == {("@bob:example.com", "LAPTOP"), ("@bob:example.com", DEVICE)}
 
 
 def uploads(endpoint: CryptoEndpoint) -> list[dict[str, Any]]:

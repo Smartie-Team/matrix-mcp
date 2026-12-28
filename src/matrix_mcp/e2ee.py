@@ -555,12 +555,14 @@ def undelivered_devices(
 
     Mirrors nio's recipient selection; devices without an Olm session (no one-time keys
     left) cannot receive keys at all, as in other Matrix clients.
+    Device IDs are scoped to a user: another account's device with this store's device ID
+    is someone else's device and counts.
     """
     expected = {
         (user_id, device.id)
         for user_id in users
         for device in olm.device_store.active_user_devices(user_id)
-        if device.id != olm.device_id
+        if (user_id, device.id) != (olm.user_id, olm.device_id)
         and not olm.is_device_blacklisted(device)
         and olm.session_store.get(device.curve25519)
     }
