@@ -603,6 +603,7 @@ def test_bot_to_bot_chain_goes_quiet_after_the_limit_until_a_person_writes(
     assert [m is addressed for m in seen] == [True, True, False, False], (
         "the 3rd bot message in a row is quiet"
     )
+    assert seen[2] is not None
     assert "chat:addressed" not in seen[2]["tags"] and "chat:ambient" in seen[2]["tags"]
     assert "chat:bot-chain-paused" in seen[2]["tags"] and seen[2]["metadata"]["isMention"] is False
     person = build_message(GROUP, message(sender="@mk:example.org"), ME)
