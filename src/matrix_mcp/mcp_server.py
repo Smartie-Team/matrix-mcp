@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Protocol
 
 from fastmcp import FastMCP
 from pydantic import Field
@@ -13,6 +13,7 @@ from matrix_mcp.conversation_tools import (
     ConversationTools,
     register_conversation_tools,
 )
+from matrix_mcp.kite import Word, compact_words, times_left_out
 from matrix_mcp.matrix_client import (
     MatrixAPIClient,
     MatrixEvent,
@@ -86,6 +87,8 @@ class MatrixMCPClient(ConversationClient, Protocol):
         filename: str | None = None,
         content_type: str | None = None,
         voice: bool = False,
+        caption: str | None = None,
+        words_ms: list[Word] | None = None,
     ) -> str: ...
 
 
@@ -221,6 +224,7 @@ class MatrixMCPTools:
         content_type: str | None = None,
         mentions: list[str] | None = None,
         voice: bool = False,  # noqa: FBT001, FBT002 - MCP tool parameter.
+        words_ms: list[Word] | None = None,
     ) -> dict[str, str]:
         """Send text or a local file, with optional thread and explicit text mentions.
 
@@ -231,15 +235,30 @@ class MatrixMCPTools:
 
         Markdown text is rendered to Matrix HTML. Text and files sent to end-to-end
         encrypted rooms are encrypted, including the file. voice=true sends an audio
-        file (Ogg Opus) as a voice message.
+        file (Ogg Opus) as a voice message; body is then its text, shown with it. words_ms adds
+        when each word is said, as [text, start_ms, end_ms], with a fourth value 1 when no space
+        goes before the word. The words must add up to body exactly; otherwise, or above 20 KB,
+        the message goes out without the times and the result's words_ms says why.
         """
         if voice and not file_path:
             msg = "voice requires file_path"
+            raise ValueError(msg)
+        caption = (body or "").strip() if voice else ""
+        if words_ms is not None and not caption:
+            msg = "words_ms requires voice and its text in body"
             raise ValueError(msg)
         if file_path:
             if mentions is not None:
                 msg = "mentions are supported only for text messages"
                 raise ValueError(msg)
+            words = compact_words(words_ms or [])
+            left_out = times_left_out(words, caption) if words else None
+            # Clients written before voice messages do not know these arguments.
+            spoken: dict[str, Any] = {"voice": True} if voice else {}
+            if caption:
+                spoken["caption"] = caption
+            if words and left_out is None:
+                spoken["words_ms"] = words
             async with self._client() as client:
                 target = _thread_for(client, room_id, thread_id)
                 event_id = await client.send_file(
@@ -248,9 +267,10 @@ class MatrixMCPTools:
                     thread_id=target,
                     filename=filename,
                     content_type=content_type,
-                    **({"voice": True} if voice else {}),
+                    **spoken,
                 )
-            return _sent(event_id, target, followed=thread_id is None)
+            sent = _sent(event_id, target, followed=thread_id is None)
+            return {**sent, "words_ms": f"left out: {left_out}"} if left_out else sent
         if body is None:
             msg = "matrix_send_message requires either body or file_path"
             raise ValueError(msg)

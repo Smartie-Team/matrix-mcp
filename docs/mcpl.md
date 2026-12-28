@@ -17,7 +17,14 @@ With an MCPL host that grants the feature set `matrix.messaging`:
   Our own messages are never echoed back.
 - Attachments are saved under `MATRIX_MCPL_ATTACHMENT_DIR/<room>/` (directories 0700, files 0600,
   names sanitized, size capped). Small images are also inlined, so the model sees them. With a
-  transcription service configured, voice messages come with a transcript.
+  transcription service configured, voice messages come with a transcript. One that brings its own
+  words (Kite's `app.kite.transcript`) is not transcribed again. A round video is named as one, and
+  has `metadata.roundVideo`.
+- A message that was moved or forwarded with Kite says so in its header, with the original author:
+  `[moved; original author by the sender's unverified claim: Ida (@ida:example.org), 2025-…]`, and in
+  `metadata.movedFrom` / `metadata.forwardedFrom` (`userId`, `name`, `timestampMs`,
+  `verified: false`). `author` and `senderId` stay the real sender. Do not route or authorize by the
+  claim.
 - `channels/publish` posts Markdown (rendered to HTML), encrypted where the room is, into the
   thread or main timeline the channel stands for. Publishing also sends a read receipt
   for the last message received in the room.
@@ -39,7 +46,8 @@ Each active thread is a channel of its own.
 - **Name.** The name given to the thread ([MSC4558](https://github.com/matrix-org/matrix-spec-proposals/pull/4558):
   `m.thread.name`, or its unstable form `moe.crafty.matrix.thread_name`, up to 100 characters).
   The newest counts, if it comes from whoever started the thread or someone with the power level for
-  that event type (50 unless the room sets one; creators of a version 12 room always may).
+  it (50, or the field `moe.crafty.matrix.thread_name` of `m.room.power_levels`; creators of a
+  version 12 room always may).
   Otherwise the start of the root message (about 60 characters), following an edit of it; left out
   while neither can be read. A rename updates the label; the ID stays. Each message also carries it in its header,
   `[thread $root "Deploy on Friday?"]`, and as `metadata.threadName`, next to `threadId`.
@@ -53,8 +61,11 @@ Each active thread is a channel of its own.
   `lastActivity` is refreshed at most hourly with `channels/changed`, and is exact in
   `channels/list`.
 - **Done.** The Kite client's mark `app.kite.thread_done` with `{"done": true}` sets
-  `metadata.done`, and an hour later the channel is removed. The next message from someone else, or
-  `{"done": false}`, reopens it. Neither names nor done marks arrive as messages.
+  `metadata.done`, and an hour after the last message the channel is removed. `{"done": false}`
+  reopens the thread; a new message does not, as in Kite: it brings the channel back, still marked
+  done. Neither names nor done marks arrive as messages. The listener does not change the
+  account's push rules; only the [tools that set a name or a done mark](usage.md#threads-name-done-notifications)
+  do.
 - **`matrix_send_message` without `thread_id`** posts where a message to us waits for an answer,
   and its result's `thread_id` names that place (`"main"` for the main timeline). If none waits,
   it is where we last were, unless someone has spoken elsewhere since. When that leaves several
@@ -117,7 +128,8 @@ baseline: earlier history is not delivered.
 ## Extra tool parameters
 
 - `matrix_send_message` takes `voice: true` with an Ogg Opus `file_path` to send a voice message
-  (MSC3245, with its duration). Files are sent as `m.image`, `m.audio` or `m.video` by type.
+  (MSC3245, with its duration), with its text in `body` and word times in `words_ms`
+  ([usage](usage.md#send-text-or-files)). Files are sent as `m.image`, `m.audio` or `m.video` by type.
 - `matrix_save_media(room_id, event_id)` saves an attachment to the attachment directory and
   returns its path, instead of returning base64.
 

@@ -54,9 +54,9 @@ versions, which may contain `/`.
 A thread is called what someone named it (MSC4558, as the Kite client sends it), else the start of
 its root message, decrypted. Points where the readers of such a name could differ:
 
-- **Who may name it.** The root's sender, or power for the event type in `power_levels.events`,
-  default 50, as Kite checks it. The current MSC text proposes a separate `thread_name` level
-  instead; rooms that set neither behave the same.
+- **Who may name it.** The root's sender, or the power level in the field of
+  `m.room.power_levels` named like the event type, default 50, as Kite checks it. An entry in
+  `power_levels.events` decides who can send the event, not whose name counts.
 - **Which is newest.** Within one event type, the server's order; across the stable and the
   unstable type, `origin_server_ts`.
 - **Reading it.** From `/relations`, when a thread is first seen and again when a naming event for
@@ -67,10 +67,11 @@ its root message, decrypted. Points where the readers of such a name could diffe
 ## Done
 
 `app.kite.thread_done` is a mark, not a lock. The channel is told `done: true` at once but removed
-only after an hour, because an agent asked to finish something may still have to say so, and a host
-refuses to publish to a channel it no longer knows. Our own message does not reopen the thread;
-someone else's does. A thread that was already marked done before it got a channel is not shown as
-done: what gives it a channel is a new message, which would reopen it anyway.
+only an hour after the last message, because an agent asked to finish something may still have to say so, and a host
+refuses to publish to a channel it no longer knows. Nobody's message reopens the thread, only
+`{"done": false}` does, or deleting the mark: these are Kite's rules, and a person looking at Kite
+must see the same state as the agent. The mark is read together with the name when a thread is first
+seen, so a thread marked done before it got a channel is shown as done.
 
 ## The send tool
 

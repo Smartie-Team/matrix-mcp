@@ -4,15 +4,15 @@ icon: lucide/wrench
 
 # Tool Reference
 
-Matrix MCP exposes 43 tools.
+Matrix MCP exposes 51 tools.
 Each one runs as the connected Matrix account, with that account's permissions, and declares whether it only reads or also writes.
 Unless a section says otherwise, the same tools are available in local stdio mode and in [authenticated HTTP](hosted.md) mode.
 
 | Area | Tools |
 | --- | --- |
 | [Session and rooms](#session-and-rooms) | `matrix_whoami`, `matrix_list_rooms`, `matrix_get_room_info`, `matrix_set_room_name`, `matrix_set_room_topic`, `matrix_set_room_avatar`, `matrix_get_space_hierarchy`, `matrix_list_space_children`, `matrix_create_space`, `matrix_add_space_child`, `matrix_remove_space_child` |
-| [Reading](#reading) | `matrix_read_room_recent`, `matrix_read_thread`, `matrix_list_threads`, `matrix_read_history`, `matrix_get_event_context`, `matrix_search_messages`, `matrix_get_reactions`, `matrix_get_read_receipts` |
-| [Writing](#writing) | `matrix_send_message`, `matrix_reply`, `matrix_react`, `matrix_edit_message`, `matrix_redact_event`, `matrix_pin_message`, `matrix_unpin_message` |
+| [Reading](#reading) | `matrix_read_room_recent`, `matrix_read_thread`, `matrix_list_threads`, `matrix_get_thread_notifications`, `matrix_read_history`, `matrix_get_event_context`, `matrix_search_messages`, `matrix_get_reactions`, `matrix_get_read_receipts` |
+| [Writing](#writing) | `matrix_send_message`, `matrix_reply`, `matrix_react`, `matrix_edit_message`, `matrix_redact_event`, `matrix_set_thread_name`, `matrix_set_thread_done`, `matrix_set_thread_notifications`, `matrix_pin_message`, `matrix_unpin_message` |
 | [Membership](#membership) | `matrix_list_room_members`, `matrix_search_users`, `matrix_invite_user`, `matrix_list_invitations`, `matrix_join_room`, `matrix_leave_room`, `matrix_create_room`, `matrix_create_dm` |
 | [Moderation](#moderation) | `matrix_get_power_levels`, `matrix_set_power_level`, `matrix_kick_user`, `matrix_ban_user`, `matrix_unban_user` |
 | [Profiles](#profiles) | `matrix_get_profile`, `matrix_set_display_name`, `matrix_set_avatar` |
@@ -139,6 +139,10 @@ Returned events include:
 | `thread_ref` | Numeric event ref for the thread root |
 | `encrypted` | Whether the message was end-to-end encrypted |
 | `decryption_error` | Why an encrypted message could not be read, if it could not |
+| `moved_from`, `forwarded_from` | Whose message it was before someone moved or forwarded it with [Kite](#kite-extensions) |
+| `media.voice`, `media.transcript` | A voice message, and its text when the sender's client sent it with the words |
+| `media.round_video` | A video message, shown as a circle |
+| `thread_marks` | `matrix_read_thread` only, on the first message: the thread's name and done mark |
 
 ### Threads
 
@@ -160,6 +164,8 @@ matrix_list_threads(room_id="!room:example.com", include="participated", before=
 Lists a room's threads, newest first, up to 50 per page.
 Each thread has its `root` message, `reply_count`, `latest_reply`, and whether the connected user `participated`, with edits resolved as in [history](#history-and-message-context).
 `include="participated"` keeps only threads the connected user has posted in.
+`marks` holds the thread's `name` and `done` (who marked it and when); it is `null` when the homeserver could not tell.
+Reading them takes three requests per thread, so ask for as many threads as you need.
 Pass `next_batch` unchanged as `before` for older threads, then read one with `matrix_read_thread`.
 
 ### History and Message Context
@@ -174,6 +180,13 @@ History pages contain newest-first events and a `next_batch` cursor for older me
 Pass that cursor unchanged as `before`; `null` means the end.
 History supports up to 100 entries per page; context supports up to 50 surrounding entries.
 Results preserve message types, attachment metadata, reply and thread relationships, edits, and redacted placeholders.
+
+### Kite Extensions
+
+[Kite](https://github.com/Smartie-Team/kite) adds fields to ordinary messages, which the read tools show:
+
+- `moved_from` and `forwarded_from` have the original author's `user_id` and `name`, and for a moved message `timestamp_ms`. **Whoever moved or forwarded the message wrote this into it, and nobody can check it**, so `verified` is always `false` and `sender` stays the real sender. Never give someone rights because of these fields.
+- `media.transcript` has the `text` and `word_count` of a voice message, as long as the words still add up to its caption. When each word was said (`words_ms`) comes only with the requested event of `matrix_get_event_context`, because it can take 20 KB per message.
 
 ### Search
 
@@ -240,7 +253,36 @@ matrix_send_message(room_id=1, file_path="workspace/report.txt", thread_id=42)
 Pass `body` for text or `file_path` for a local file; `filename` and `content_type` optionally override what is sent for a file.
 `mentions` takes full Matrix user IDs and adds explicit mentions, which is how you address a specific person or agent; it works for text messages only.
 In encrypted rooms, text and files are both sent encrypted.
+
+For a voice message pass an Ogg Opus file and `voice=true`, with its text in `body` if you have it:
+
+```text
+matrix_send_message(room_id=1, file_path="v.ogg", voice=true, body="See you at noon",
+                    words_ms=[["See", 120, 340], ["you", 340, 460], ["at", 460, 560], ["noon", 560, 980]])
+```
+
+`words_ms` is each word with its start and end in milliseconds; a fourth value `1` means no space before it.
+The words must add up to `body` exactly and stay under 20 KB. Otherwise the message is sent without the times, and `words_ms` in the result says why.
+For other files `body` is not sent.
+
 Local file sends are a stdio feature; authenticated HTTP mode sends text only and uses [Media](#media) for files.
+
+### Threads: Name, Done, Notifications
+
+```text
+matrix_set_thread_name(room_id="!room:example.com", thread_id="$root", name="Train to Lviv")
+matrix_set_thread_done(room_id="!room:example.com", thread_id="$root", done=true)
+matrix_set_thread_notifications(room_id="!room:example.com", thread_id="$root", mode="mentions")
+matrix_get_thread_notifications(room_id="!room:example.com", thread_id="$root")
+```
+
+`thread_id` is the thread's first message.
+
+- **Name** ([MSC4558](https://github.com/matrix-org/matrix-spec-proposals/pull/4558)): up to 100 characters; an empty one removes it. Whoever wrote the first message can set it, and so can moderators (power level 50, or `moe.crafty.matrix.thread_name` in `m.room.power_levels`).
+- **Done** (`app.kite.thread_done`): anyone who can write can set it and take it back. It is a mark, not a lock, and a new message does not take it back.
+- **Notifications**: `all`, `mentions`, `off`, or `default` for the same as the room. These are the account's push rules, so they hold on all its devices. In encrypted rooms the homeserver cannot see mentions.
+
+Naming a thread or marking it done also adds a push rule per type (`app.kite.quiet.…`) to the connected account, as Kite does. Without it, the homeserver counts such marks in encrypted rooms as unread messages.
 
 ### Replies, Reactions, and Corrections
 

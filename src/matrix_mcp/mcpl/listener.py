@@ -15,6 +15,7 @@ import mimetypes
 import os
 import re
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -22,18 +23,19 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from nio import JoinResponse, MegolmEvent, SyncResponse
 
 from matrix_mcp import history, threads
+from matrix_mcp import thread_marks as marks
 from matrix_mcp.e2ee import _decrypt_with, set_shared_session
+from matrix_mcp.kite import as_dict, is_round_video, is_voice, transcript_of
 from matrix_mcp.matrix_events import normalize_timeline_event
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id
 from matrix_mcp.matrix_media import EventAttachment, MatrixMedia
-from matrix_mcp.mcpl import crosssign, marks, transcribe
+from matrix_mcp.mcpl import crosssign, transcribe
 from matrix_mcp.mcpl.incoming import (
     Attachment,
     Incoming,
     Me,
     ReplyTarget,
     RoomInfo,
-    as_dict,
     build_message,
     build_notice,
     channel_id,
@@ -96,7 +98,8 @@ DELIVERY_ATTEMPTS = 3
 THREAD_FOLLOW_SECONDS = 6 * 3600
 THREADS_KEPT = 1000
 THREAD_CHANNELS_MAX = 100
-# A thread marked done keeps its channel this long: an answer may be on its way.
+# A thread marked done keeps its channel this long after the last message: an answer may be on
+# its way.
 DONE_GRACE_SECONDS = 3600
 # `lastActivity` is refreshed on the host at most this often; each message carries its own time.
 ACTIVITY_REFRESH_SECONDS = 3600
@@ -178,8 +181,10 @@ class MatrixListener:
         self.thread_roots: dict[tuple[str, str], tuple[str, str | None]] = {}
         # (room, thread root) -> the name given to the thread, None if it has none.
         self.given_names: dict[tuple[str, str], str | None] = {}
-        # An event that named a thread -> that thread, for its deletion.
-        self.naming_events: dict[str, tuple[str, str]] = {}
+        # (room, thread root) -> whether it is marked done.
+        self.done_marks: dict[tuple[str, str], bool] = {}
+        # An event that marked a thread -> that thread, for its deletion.
+        self.marking_events: dict[str, tuple[str, str]] = {}
         # Where messages addressed to us wait for an answer, and since when.
         self.unanswered: dict[tuple[str, str | None], float] = {}
         # Consecutive messages from bots (or us) since a person last wrote, per thread; the main
@@ -272,9 +277,10 @@ class MatrixListener:
                     _LOGGER.info(
                         "room %s: more messages than one sync returns; older ones skipped", room_id
                     )
-                    # A new name may be among them.
+                    # A new mark may be among them.
                     for key in [key for key in self.given_names if key[0] == room_id]:
                         del self.given_names[key]
+                        self.done_marks.pop(key, None)
             await self._announce_updates()
         await self._handle_invites(response)
         # Keys from a room key bundle (MSC4268) — a new device gets its bundle in its first
@@ -393,13 +399,21 @@ class MatrixListener:
         if not is_message:
             event_id = known.last_event if known else thread_id
         self.state.threads[channel] = ThreadChannel(
-            # A new message in a thread marked done reopens it.
-            done=known.done if known and (edited or not is_message) else None,
+            done=self._done_since(room_id, thread_id, known),
             last_event=event_id,
             last_activity=time.time(),
             is_open=known.is_open if known else room_id in self.open_rooms,
             name=self._known_name(room_id, thread_id) or (known.name if known else None),
         )
+
+    def _done_since(
+        self, room_id: str, thread_id: str, known: ThreadChannel | None
+    ) -> float | None:
+        """A new message does not reopen a thread that is marked done, as in Kite."""
+        since = known.done if known else None
+        if not self.done_marks.get((room_id, thread_id), since is not None):
+            return None
+        return since or time.time()
 
     async def _remove_idle_threads(self) -> None:
         """Threads done or nobody writes in any more leave the host's list, oldest first."""
@@ -412,7 +426,7 @@ class MatrixListener:
             for index, (channel, entry) in enumerate(entries.items())
             if index < excess
             or entry.last_activity < idle_since
-            or (entry.done is not None and entry.done < done_since)
+            or (entry.done is not None and max(entry.done, entry.last_activity) < done_since)
         ]
         await self._remove_channels(idle)
 
@@ -539,7 +553,7 @@ class MatrixListener:
                 await self._note_mark(room_id, mark, source)
             return None
         if source.get("type") == "m.room.redaction":
-            await self._note_unnamed(source)
+            await self._note_unmarked(source)
         thread_id = None
         if source.get("type") in {
             "m.room.message",
@@ -574,16 +588,17 @@ class MatrixListener:
 
     async def _note_mark(self, room_id: str, mark: marks.Mark, source: dict[str, Any]) -> None:
         """A thread was named, or marked done or not done."""
+        _bounded(self.marking_events)[source["event_id"]] = (room_id, mark.thread_id)
         if mark.kind in marks.NAME_TYPES:
-            _bounded(self.naming_events)[source["event_id"]] = (room_id, mark.thread_id)
-            await self._rename(room_id, mark.thread_id)
+            await self._reread_marks(room_id, mark.thread_id)
             return
         channel = channel_id(room_id, mark.thread_id)
-        done = as_dict(source.get("content")).get("done")
+        done = as_dict(source.get("content")).get("done") is True
+        _bounded(self.done_marks)[room_id, mark.thread_id] = done
         entry = self.state.threads.get(channel)
-        if done is True and entry is not None:
+        if done and entry is not None:
             entry.done = entry.done or time.time()
-        elif done is False and self.settings.thread_channels:
+        elif not done and self.settings.thread_channels:
             if entry is not None:
                 entry.done = None
             elif room_id in self.rooms and self._wanted(room_id):
@@ -595,18 +610,22 @@ class MatrixListener:
                 )
                 await self._add_channels({channel})
 
-    async def _note_unnamed(self, redaction: dict[str, Any]) -> None:
-        """Deleting the event that named a thread brings back its previous name."""
+    async def _note_unmarked(self, redaction: dict[str, Any]) -> None:
+        """Deleting the event that marked a thread brings back the mark before it."""
         target = redaction.get("redacts") or as_dict(redaction.get("content")).get("redacts")
-        thread = self.naming_events.pop(target, None) if isinstance(target, str) else None
+        thread = self.marking_events.pop(target, None) if isinstance(target, str) else None
         if thread is not None:
-            await self._rename(*thread)
+            await self._reread_marks(*thread)
 
-    async def _rename(self, room_id: str, thread_id: str) -> None:
-        """Read a thread's given names again: the newest one does not count if its sender may not
-        name the thread."""
-        self.given_names.pop((room_id, thread_id), None)
+    async def _reread_marks(self, room_id: str, thread_id: str) -> None:
+        """Read a thread's marks again: the newest name does not count if its sender may not name
+        the thread."""
+        key = (room_id, thread_id)
+        self.given_names.pop(key, None)
         await self._update_name(room_id, thread_id)
+        entry = self.state.threads.get(channel_id(room_id, thread_id))
+        if entry is not None and key in self.done_marks:
+            entry.done = (entry.done or time.time()) if self.done_marks[key] else None
 
     async def _note_root_edit(self, room_id: str, edited: str, sender: str, body: object) -> None:
         """An unnamed thread is called after its root, also when that is edited."""
@@ -755,21 +774,22 @@ class MatrixListener:
     async def _given_name(self, key: tuple[str, str], root_sender: str) -> str | None:
         if key not in self.given_names:
             room_id, thread_id = key
+
+            async def decrypt(raw: dict[str, Any]) -> dict[str, Any]:
+                return self._readable(room_id, raw)
+
             try:
-                given, named_by = await marks.given_name(
-                    self.http,
-                    room_id,
-                    thread_id,
-                    root_sender=root_sender,
-                    decrypt=lambda raw: self._readable(room_id, raw),
+                found = await marks.read_marks(
+                    self.http, room_id, thread_id, starter=root_sender, decrypt=decrypt
                 )
             except (RuntimeError, ValueError):
                 # Asked again with the next message.
                 entry = self.state.threads.get(channel_id(room_id, thread_id))
                 return entry.name if entry else None
-            if named_by is not None:
-                _bounded(self.naming_events)[named_by] = key
-            _bounded(self.given_names)[key] = given_thread_name(given)
+            for event_id in found.event_ids:
+                _bounded(self.marking_events)[event_id] = key
+            _bounded(self.done_marks)[key] = found.done is not None
+            _bounded(self.given_names)[key] = given_thread_name(found.name)
         return self.given_names[key]
 
     def _is_bot(self, user_id: str) -> bool:
@@ -974,6 +994,7 @@ class MatrixListener:
             sender=sender,
             sender_name=self._name(room_id, sender) if sender else None,
             snippet=snippet(content.get("body") if isinstance(content.get("body"), str) else None),
+            content=content,
         )
 
     async def _attachment(
@@ -984,17 +1005,25 @@ class MatrixListener:
         mimetype = info.get("mimetype") if isinstance(info.get("mimetype"), str) else None
         size = info.get("size") if isinstance(info.get("size"), int) else None
         filename = str(content.get("filename") or content.get("body") or "attachment")
-        voice = "org.matrix.msc3245.voice" in content
         encrypted_file = content.get("file") if isinstance(content.get("file"), dict) else None
         url = content.get("url") or (encrypted_file or {}).get("url")
-        base = Attachment(kind=kind, filename=filename, mimetype=mimetype, size=size, voice=voice)
+        spoken = transcript_of(content)  # Heard by the sender's client.
+        base = Attachment(
+            kind=kind,
+            filename=filename,
+            mimetype=mimetype,
+            size=size,
+            voice=is_voice(content),
+            round_video=is_round_video(content),
+            transcript=spoken.text if spoken else None,
+        )
         cap = self.settings.attachment_max_bytes
         if self.settings.attachment_dir is None:
-            return _replace(base, note="no attachment directory is configured")
+            return replace(base, note="no attachment directory is configured")
         if not isinstance(url, str):
-            return _replace(base, note="the event has no media URL")
+            return replace(base, note="the event has no media URL")
         if size is not None and size > cap:
-            return _replace(base, note=f"larger than the {cap} byte limit")
+            return replace(base, note=f"larger than the {cap} byte limit")
         try:
             data, served_type = await self.media.download_bytes(
                 url,
@@ -1002,7 +1031,7 @@ class MatrixListener:
                 max_bytes=cap,
             )
         except (RuntimeError, ValueError) as exc:
-            return _replace(base, note=str(exc))
+            return replace(base, note=str(exc))
         mimetype = mimetype or served_type
         path = save_attachment(
             self.settings.attachment_dir, room_id, event_id, filename, mimetype, data
@@ -1014,13 +1043,17 @@ class MatrixListener:
             and len(data) <= self.settings.inline_image_max_bytes
             else None
         )
-        transcript = None
-        if kind == "audio" and self.settings.transcribe_url:
+        transcript = base.transcript
+        if kind == "audio" and transcript is None and self.settings.transcribe_url:
             transcript = await transcribe.transcribe(self.settings, path, mimetype)
-        return Attachment(
-            kind=kind, filename=filename, mimetype=mimetype, size=len(data), path=str(path),
-            voice=voice, image_base64=image_b64, transcript=transcript,
-        )  # fmt: skip
+        return replace(
+            base,
+            mimetype=mimetype,
+            size=len(data),
+            path=str(path),
+            image_base64=image_b64,
+            transcript=transcript,
+        )
 
     # -- delivery ---------------------------------------------------------------------------
 
@@ -1078,10 +1111,3 @@ def _bounded[K, V](entries: dict[K, V]) -> dict[K, V]:
     while len(entries) >= THREADS_KEPT:
         del entries[next(iter(entries))]
     return entries
-
-
-def _replace(attachment: Attachment, *, note: str) -> Attachment:
-    return Attachment(
-        kind=attachment.kind, filename=attachment.filename, mimetype=attachment.mimetype,
-        size=attachment.size, voice=attachment.voice, note=note,
-    )  # fmt: skip

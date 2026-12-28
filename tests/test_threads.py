@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from matrix_mcp import thread_marks as marks
 from matrix_mcp import threads
 from matrix_mcp.config import MatrixMCPConfig
 from matrix_mcp.mcp_server import MatrixMCPTools
 from matrix_mcp.mcpl import listener as listener_module
-from matrix_mcp.mcpl import marks
 from matrix_mcp.mcpl.handlers import ChannelHandlers
 from matrix_mcp.mcpl.incoming import RoomInfo, channel_id, parse_channel_id, thread_name
 from matrix_mcp.mcpl.listener import (
@@ -278,7 +278,7 @@ async def test_a_given_name_replaces_the_roots_text_and_the_newest_counts(room: 
     await room.says("hey, long question", edits="$root")
     assert await named(room) == "Stable type", "an edited root does not rename a named thread"
     deleted = await room.names("$root", "x" * 200)
-    assert await named(room) == "x" * 100 + "…"
+    assert await named(room) == "x" * 100, "cut to the length Kite shows"
     room.http.events[deleted]["content"] = {}
     await room.event("m.room.redaction", {"redacts": deleted})
     assert await named(room) == "Stable type", "deleting a name brings the previous one back"
@@ -306,9 +306,12 @@ async def test_only_the_starter_and_moderators_name_a_thread(room: Room) -> None
         assert await named(room) == f"By {owner}", "a v12 creator has no listed level"
     levels = room.http.state["m.room.power_levels"]
     levels["events"] = {"moe.crafty.matrix.thread_name": 0}
+    await room.names("$root", "Bob's, sent but not counted", sender=bob)
+    assert await named(room) == "By @founder:example.org", "Kite reads the level itself, not this"
+    levels["moe.crafty.matrix.thread_name"] = 0
     await room.names("$root", "Anyone's", sender=bob)
     assert await named(room) == "Anyone's", "the room opened naming to all"
-    levels["events"] = {"moe.crafty.matrix.thread_name": 100}
+    levels["moe.crafty.matrix.thread_name"] = 100
     await room.names("$root", "Alice's, once more")
     await room.names("$root", "Moderator's, too low now", sender=mod)
     assert await named(room) == "Alice's, once more"
@@ -553,7 +556,7 @@ async def test_an_idle_thread_is_removed_and_its_next_message_brings_it_back(roo
     assert [d["id"] for d in change["added"]] == [channels[0]]
 
 
-async def test_a_done_thread_leaves_after_a_while_and_a_message_reopens_it(room: Room) -> None:
+async def test_a_done_thread_stays_done_and_leaves_after_a_while(room: Room) -> None:
     channel = channel_id(ROOM, "$a")
 
     async def done(*, value: bool) -> None:
@@ -575,25 +578,26 @@ async def test_a_done_thread_leaves_after_a_while_and_a_message_reopens_it(room:
     await done(value=True)
     assert room.listener.state.threads == {}, "a done thread nobody writes in gets no channel"
     await arrives("one")
+    [added] = [params["added"] for name, params in room.host.calls if "added" in params]
+    assert added[0]["metadata"]["done"] is True, "marked before it had a channel"
     room.host.calls.clear()
+    await done(value=False)
     await done(value=True)
-    assert shown() == [True]
+    assert shown() == [False, True]
     room.listener.state.note_own("$one")
     await room.reacts("$one")
     await room.says("one!", edits="$one")
     await room.listener._announce_updates()
-    assert shown() == [], "neither a reaction nor an edit reopens it"
     await arrives("two")
-    assert shown() == [False]
-    await done(value=True)
-    await done(value=False)
-    assert shown() == [True, False]
-    await done(value=True)
+    assert shown() == [], "neither a reaction, an edit nor a new message reopens it, as in Kite"
     await room.listener._remove_idle_threads()
     assert channel in room.listener.registered, "an answer may still be on its way"
     entry = room.listener.state.threads[channel]
     assert entry.done is not None
     entry.done -= DONE_GRACE_SECONDS + 1
+    await room.listener._remove_idle_threads()
+    assert channel in room.listener.registered, "someone wrote there just now"
+    entry.last_activity -= DONE_GRACE_SECONDS + 1
     room.host.calls.clear()
     await room.listener._remove_idle_threads()
     assert room.host.take() == [{"removed": [channel]}]
@@ -602,6 +606,18 @@ async def test_a_done_thread_leaves_after_a_while_and_a_message_reopens_it(room:
     assert [d["id"] for d in change["added"]] == [channel], "marked not done: back at once"
     entry = room.listener.state.threads[channel]
     assert entry.done is None
+
+
+async def test_deleting_a_done_mark_brings_back_the_one_before(room: Room) -> None:
+    await room.says("Deploy?", event_id="$a")
+    await room.says("hi", thread="$a")
+    entry = room.listener.state.threads[channel_id(ROOM, "$a")]
+    await room.marks(marks.DONE_TYPE, "$a", {"done": True})
+    reopened = await room.marks(marks.DONE_TYPE, "$a", {"done": False})
+    assert entry.done is None
+    room.http.events[reopened]["content"] = {}
+    await room.event("m.room.redaction", {"redacts": reopened})
+    assert entry.done is not None
 
 
 async def test_done_survives_a_restart(tmp_path: Path, room: Room) -> None:
