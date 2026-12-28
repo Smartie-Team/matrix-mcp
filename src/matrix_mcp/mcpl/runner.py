@@ -12,7 +12,7 @@ import anyio
 
 from matrix_mcp.config import MatrixMCPConfig
 from matrix_mcp.e2ee import MatrixE2EE
-from matrix_mcp.matrix_client import NioMatrixDriver
+from matrix_mcp.matrix_client import MatrixAPIClient, NioMatrixDriver
 from matrix_mcp.mcpl.handlers import ChannelHandlers
 from matrix_mcp.mcpl.incoming import as_dict
 from matrix_mcp.mcpl.listener import MatrixListener, save_attachment
@@ -21,6 +21,8 @@ from matrix_mcp.mcpl.protocol import McplConnection, run_fastmcp_stdio
 from matrix_mcp.mcpl.settings import ListenerSettings
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from anyio.abc import TaskGroup
     from fastmcp import FastMCP
 
@@ -39,7 +41,9 @@ def configure_logging() -> None:
     package.propagate = False
 
 
-def register_save_media(mcp: FastMCP, settings: ListenerSettings) -> None:
+def register_save_media(
+    mcp: FastMCP, settings: ListenerSettings, config_path: Path | None = None
+) -> None:
     """matrix_save_media: an attachment to a file in the workspace, instead of base64."""
     directory = settings.attachment_dir
     if directory is None:
@@ -50,7 +54,7 @@ def register_save_media(mcp: FastMCP, settings: ListenerSettings) -> None:
 
         Returns the file path, size and type; the content stays out of the conversation.
         """
-        driver = NioMatrixDriver(MatrixMCPConfig.load())
+        driver = NioMatrixDriver(MatrixMCPConfig.load(config_path))
         try:
             attachment = await driver.events.attachment(room_id, event_id)
             data, served_type = await driver.media.download_bytes(
@@ -68,7 +72,7 @@ def register_save_media(mcp: FastMCP, settings: ListenerSettings) -> None:
     mcp.tool(matrix_save_media, annotations={"readOnlyHint": False, "destructiveHint": False})
 
 
-def register_share_history(mcp: FastMCP) -> None:
+def register_share_history(mcp: FastMCP, config_path: Path | None = None) -> None:
     """matrix_share_room_history (MSC4268), only where MATRIX_MCP_SHARE_HISTORY_TO is set."""
     from matrix_mcp import history  # noqa: PLC0415
     from matrix_mcp.e2ee import MatrixE2EE, shared_session  # noqa: PLC0415
@@ -86,7 +90,7 @@ def register_share_history(mcp: FastMCP) -> None:
         to the given devices if they are cross-signed by their owner, and only for users this
         server may share with (MATRIX_MCP_SHARE_HISTORY_TO).
         """
-        config = MatrixMCPConfig.load()
+        config = MatrixMCPConfig.load(config_path)
         http = MatrixHTTP(config)
         owner = shared_session()
         crypto = owner or MatrixE2EE(config)
@@ -122,12 +126,14 @@ def restrict_tools(mcp: FastMCP, allowed: str | None) -> list[str]:
     return removed
 
 
-async def _wait_for_config(timeout: float = CONFIG_WAIT_SECONDS) -> MatrixMCPConfig:
+async def _wait_for_config(
+    config_path: Path | None = None, *, timeout: float = CONFIG_WAIT_SECONDS
+) -> MatrixMCPConfig:
     """The credentials may be rendered by a secrets agent a little after the host starts us."""
     deadline = anyio.current_time() + timeout
     while True:
         try:
-            return MatrixMCPConfig.load()
+            return MatrixMCPConfig.load(config_path)
         except (OSError, ValueError):
             if anyio.current_time() >= deadline:
                 raise
@@ -135,7 +141,7 @@ async def _wait_for_config(timeout: float = CONFIG_WAIT_SECONDS) -> MatrixMCPCon
             await anyio.sleep(5)
 
 
-def build(mcp: FastMCP) -> tuple[McplConnection, Any]:
+def build(mcp: FastMCP, config_path: Path | None = None) -> tuple[McplConnection, Any]:
     connection = McplConnection()
     grant = Grant()
 
@@ -160,7 +166,7 @@ def build(mcp: FastMCP) -> tuple[McplConnection, Any]:
         if not grant.allows(INCOMING):
             _LOGGER.warning("matrix.messaging is not granted; MCP tools only")
             return
-        config = await _wait_for_config()
+        config = await _wait_for_config(config_path)
         listener = MatrixListener(
             config, ListenerSettings.from_env(), conn, grant, MatrixE2EE(config, catch_up=False)
         )
@@ -171,13 +177,16 @@ def build(mcp: FastMCP) -> tuple[McplConnection, Any]:
     return connection, on_ready
 
 
-def serve_stdio() -> None:
+def serve_stdio(config_path: Path | None = None) -> None:
+    """Serve stdio; `config_path` pins the credentials file, for the tools and the listener."""
     from matrix_mcp.mcp_server import create_mcp_server  # noqa: PLC0415
 
     configure_logging()
-    mcp = create_mcp_server()
-    register_save_media(mcp, ListenerSettings.from_env())
-    register_share_history(mcp)
+    mcp = create_mcp_server(
+        client_factory=lambda: MatrixAPIClient(MatrixMCPConfig.load(config_path))
+    )
+    register_save_media(mcp, ListenerSettings.from_env(), config_path)
+    register_share_history(mcp, config_path)
     restrict_tools(mcp, os.environ.get("MATRIX_MCP_TOOLS"))
-    connection, on_ready = build(mcp)
+    connection, on_ready = build(mcp, config_path)
     anyio.run(run_fastmcp_stdio, mcp, connection, manifest(), on_ready)

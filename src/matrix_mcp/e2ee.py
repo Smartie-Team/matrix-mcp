@@ -13,6 +13,7 @@ import hashlib
 import logging
 import os
 import sqlite3
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -23,7 +24,6 @@ from nio import (
     AsyncClientConfig,
     JoinedMembersResponse,
     KeysQueryResponse,
-    KeysUploadResponse,
     MegolmEvent,
     ShareGroupSessionResponse,
     SyncResponse,
@@ -35,18 +35,47 @@ from nio.rooms import MatrixRoom
 from peewee import PeeweeException
 
 from matrix_mcp import history
-from matrix_mcp.config import data_directory, default_config_path
+from matrix_mcp.config import data_directory, legacy_default_config_path
+from matrix_mcp.crypto_sync import (
+    E2EEUnavailableError,
+    require_olm,
+    send_queued_to_device,
+    sync_to_device,
+    upload_keys,
+)
+from matrix_mcp.device_verification import (
+    VERIFICATION_TIMEOUT_SECONDS,
+    DeviceVerification,
+    DeviceVerifier,
+    InteractiveVerification,
+)
 from matrix_mcp.http_headers import resolve_http_headers
-from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id, uncached_sync_filter
+from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id
 from matrix_mcp.tls import default_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
     from pathlib import Path
 
     from nio.crypto import Olm
 
     from matrix_mcp.config import MatrixMCPConfig
+    from matrix_mcp.sas_verification import SasVerification
+
+__all__ = [
+    "E2EE_UNSUPPORTED",
+    "MISSING_ROOM_KEY",
+    "DecryptedEvent",
+    "DeviceVerification",
+    "E2EEStatus",
+    "E2EEUnavailableError",
+    "InteractiveVerification",
+    "MatrixE2EE",
+    "RoomCrypto",
+    "e2ee_lock_path",
+    "e2ee_store_path",
+    "undelivered_devices",
+]
 
 # nio's event validation and crypto logs embed whole events, including decrypted text
 # and attachment keys; keep them out of the MCP client's stderr log. Other nio
@@ -67,27 +96,17 @@ _MAX_RETRIES = 3
 _DEDICATED_DEVICE_HINT = (
     "log in with `matrix-mcp auth sso` or `matrix-mcp auth password` to create a dedicated device"
 )
-# Only to-device messages (room keys) and key counts are needed from /sync.
-_CATCH_UP_FILTER: dict[str, Any] = {
-    "presence": {"types": []},
-    "account_data": {"types": []},
-    "room": {"rooms": []},
-}
 
 
 def e2ee_store_path(config: MatrixMCPConfig) -> Path:
     key = f"{config.normalized_homeserver}|{config.user_id or ''}|{config.device_id or ''}"
     digest = hashlib.sha256(key.encode()).hexdigest()[:16]
-    return data_directory(default_config_path) / f"e2ee-{digest}"
+    return data_directory(legacy_default_config_path) / f"e2ee-{digest}"
 
 
 def e2ee_lock_path(store_path: Path) -> Path:
     """Lock beside the store, so deleting the store cannot race a session using it."""
     return store_path.with_name(f"{store_path.name}.lock")
-
-
-class E2EEUnavailableError(RuntimeError):
-    """The local device cannot use end-to-end encryption right now."""
 
 
 @dataclass(frozen=True)
@@ -133,6 +152,7 @@ class MatrixE2EE:
         self._user_id = config.user_id
         self._device_id = config.device_id
         self._access_token = token
+        self._verifier = DeviceVerifier(self._http, self._user_id, self._device_id)
         self._store_path = store_path
         self._lock_timeout = lock_timeout
         # A long-lived owner that runs its own /sync (the MCPL listener) receives room keys
@@ -157,7 +177,7 @@ class MatrixE2EE:
                 await crosssign.ensure(client, self._http, self.store_path)
             return E2EEStatus(
                 device_id=self._device_id,
-                fingerprint=_olm(client).account.identity_keys["ed25519"],
+                fingerprint=require_olm(client).account.identity_keys["ed25519"],
                 store_path=self.store_path,
             )
         finally:
@@ -172,6 +192,37 @@ class MatrixE2EE:
             except (EncryptionError, ValueError, TypeError, KeyError) as exc:
                 msg = "Could not import room keys: wrong passphrase or invalid key export file"
                 raise ValueError(msg) from exc
+        finally:
+            await self.aclose()
+
+    async def verify_device(
+        self, *, recovery_key: str | None = None, passphrase: str | None = None
+    ) -> DeviceVerification:
+        """Sign this device with the account's self-signing key from secret storage."""
+        return await self._verifier.verify_device(
+            self._verification_session(), recovery_key=recovery_key, passphrase=passphrase
+        )
+
+    async def verify_with_device(
+        self,
+        confirm: Callable[[SasVerification], Awaitable[bool]],
+        notify: Callable[[str], None],
+        *,
+        max_wait: float = VERIFICATION_TIMEOUT_SECONDS,
+    ) -> InteractiveVerification:
+        """Answer a SAS verification started from another of the user's devices."""
+        return await self._verifier.verify_with_device(
+            self._verification_session(interactive=True), confirm, notify, max_wait=max_wait
+        )
+
+    @asynccontextmanager
+    async def _verification_session(
+        self, *, interactive: bool = False
+    ) -> AsyncIterator[AsyncClient]:
+        try:
+            yield await self._session(
+                catch_up=not interactive, disable_nio_verification=interactive
+            )
         finally:
             await self.aclose()
 
@@ -190,7 +241,7 @@ class MatrixE2EE:
         except E2EEUnavailableError as exc:
             msg = f"Cannot encrypt for this room: {exc}"
             raise RuntimeError(msg) from exc
-        olm = _olm(client)
+        olm = require_olm(client)
         room = client.rooms.get(room_id)
         if room is None:
             room = MatrixRoom(room_id, self._user_id, encrypted=True)
@@ -281,20 +332,26 @@ class MatrixE2EE:
         """Open (once) and return the device's crypto client; the caller must aclose() later."""
         return await self._session()
 
-    async def _session(self) -> AsyncClient:
+    async def _session(
+        self, *, catch_up: bool = True, disable_nio_verification: bool = False
+    ) -> AsyncClient:
         async with self._open_lock:
             if self._client is not None:
+                if disable_nio_verification:
+                    _disable_nio_verification(self._client)
                 return self._client
             if self._error is not None:
                 raise self._error
             try:
-                self._client = await self._connect()
+                self._client = await self._connect(
+                    catch_up=catch_up, disable_nio_verification=disable_nio_verification
+                )
             except E2EEUnavailableError as exc:
                 self._error = exc
                 raise
             return self._client
 
-    async def _connect(self) -> AsyncClient:
+    async def _connect(self, *, catch_up: bool, disable_nio_verification: bool) -> AsyncClient:
         path = self.store_path
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -313,12 +370,14 @@ class MatrixE2EE:
         try:
             _private_directory(path)
             client = self._new_client(path)
+            if disable_nio_verification:
+                _disable_nio_verification(client)
             await self._check_device_identity(client)
-            await _upload_keys(client)
-            if self._catch_up:
+            await upload_keys(client)
+            if catch_up and self._catch_up:
                 await _catch_up(client)
-                await _upload_keys(client)
-                await _send_queued_to_device(client)
+                await upload_keys(client)
+                await send_queued_to_device(client)
                 await history.process_bundles(client, self._http)
         except BaseException as exc:
             await _release(client, file_lock)
@@ -337,7 +396,7 @@ class MatrixE2EE:
         client's device would break that client. A brand-new store may publish its keys
         only when the device has none yet.
         """
-        olm = _olm(client)
+        olm = require_olm(client)
         identity = await client.whoami()
         if not isinstance(identity, WhoamiResponse):
             msg = "Matrix whoami failed; cannot confirm which device the access token belongs to"
@@ -389,7 +448,7 @@ class MatrixE2EE:
             store_path=str(path),
             config=AsyncClientConfig(
                 encryption_enabled=True,
-                # _catch_up saves the token itself, after room keys are stored.
+                # Our sync loops save the token themselves, after processing each batch.
                 store_sync_tokens=False,
                 custom_headers=headers or None,
                 max_timeouts=_MAX_RETRIES,
@@ -429,15 +488,6 @@ def set_shared_session(session: MatrixE2EE | None) -> None:
     _shared_session = session
 
 
-async def _upload_keys(client: AsyncClient) -> None:
-    if not client.should_upload_keys:
-        return
-    response = await client.keys_upload()
-    if not isinstance(response, KeysUploadResponse):
-        msg = f"Matrix key upload failed: {response}"
-        raise E2EEUnavailableError(msg)
-
-
 async def _catch_up(client: AsyncClient) -> None:
     """Receive queued room keys; the homeserver delivers to-device messages in batches.
 
@@ -449,19 +499,13 @@ async def _catch_up(client: AsyncClient) -> None:
         msg = "End-to-end encryption store is not loaded"
         raise E2EEUnavailableError(msg)
     since = store.load_sync_token()
-    olm = _olm(client)
+    olm = require_olm(client)
     for _ in range(_MAX_CATCH_UP_SYNCS):
         # nio drops timeout=0 from the request, so the homeserver applies its default
         # long-poll; full_state requests are answered at once. The filter excludes all
         # rooms, so full state adds nothing to the response.
         async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
-            response = await client.sync(
-                timeout=0,
-                since=since,
-                sync_filter=uncached_sync_filter(_CATCH_UP_FILTER),
-                full_state=True,
-                set_presence="offline",
-            )
+            response = await sync_to_device(client, since, poll_milliseconds=0, full_state=True)
         if not isinstance(response, SyncResponse):
             msg = "Matrix sync for end-to-end encryption keys failed"
             raise E2EEUnavailableError(msg)
@@ -476,18 +520,12 @@ async def _catch_up(client: AsyncClient) -> None:
     _LOGGER.info("End-to-end encryption catch-up stopped after %s syncs", _MAX_CATCH_UP_SYNCS)
 
 
-async def _send_queued_to_device(client: AsyncClient) -> None:
-    """Send the Olm session repairs nio queues for broken sessions, best effort.
+def _disable_nio_verification(client: AsyncClient) -> None:
+    require_olm(client).handle_key_verification = _ignore_verification_event  # ty: ignore[invalid-assignment]
 
-    Repairs need the sender's device keys, so only devices this store already knows can
-    be repaired, and a failed repair is retried only if that device sends again.
-    """
-    try:
-        if client.should_claim_keys:
-            await client.keys_claim(client.get_users_for_key_claiming())
-        await client.send_to_device_messages()
-    except (ClientError, TimeoutError):
-        _LOGGER.info("Could not send queued Olm session repairs")
+
+def _ignore_verification_event(_event: object) -> None:
+    return None
 
 
 class _CryptoClient(AsyncClient):  # type: ignore[misc]  # nio ships no type stubs.
@@ -572,7 +610,7 @@ def _decrypt_with(  # noqa: PLR0911 - One exit per reason an event stays encrypt
         return DecryptedEvent(raw, _UNSUPPORTED_EVENT)
     if not isinstance(event, MegolmEvent):
         return DecryptedEvent(raw, _UNSUPPORTED_EVENT)
-    olm = _olm(client)
+    olm = require_olm(client)
     if olm.inbound_group_store.get(room_id, event.sender_key, event.session_id) is None:
         return DecryptedEvent(raw, MISSING_ROOM_KEY)
     try:
@@ -610,13 +648,6 @@ def _decrypt_with(  # noqa: PLR0911 - One exit per reason an event stays encrypt
         }
         merged["unsigned"] = {**unsigned, "m.relations": relations}
     return DecryptedEvent(merged)
-
-
-def _olm(client: AsyncClient) -> Olm:
-    if client.olm is None:
-        msg = "End-to-end encryption support is not installed"
-        raise E2EEUnavailableError(msg)
-    return client.olm
 
 
 def _bundled_replacement(raw: dict[str, Any]) -> dict[str, Any] | None:

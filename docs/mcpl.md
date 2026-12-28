@@ -84,6 +84,8 @@ the device cross-signs itself (master, self-signing and user-signing keys, kept 
 0600), so clients show it as verified by its owner. An encrypted message whose key has not arrived
 within a minute is delivered as unreadable rather than held forever.
 
+`matrix-mcp e2ee setup`, `verify` and `import-keys` need the same store: stop the server first.
+
 ## Durability
 
 The sync token is saved after each batch has been handed to the host. A restart delivers what
@@ -94,7 +96,7 @@ baseline: earlier history is not delivered.
 
 | Variable | Meaning |
 | --- | --- |
-| `MATRIX_MCP_CONFIG` | Path of `config.json` (credentials); default: the platform config directory |
+| `MATRIX_MCP_CONFIG` | Path of `config.json` (credentials); default: the platform config directory. `serve --config` wins over it for credentials, and unlike it must exist at startup |
 | `MATRIX_MCP_DATA_DIR` | Encryption store and ID refs; default: beside the config |
 | `MATRIX_MCPL_STATE_DIR` | Listener state (sync token); default: the data directory |
 | `MATRIX_MCPL_INVITE_FROM` | Comma-separated user IDs whose invitations are accepted |
