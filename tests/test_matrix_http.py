@@ -337,9 +337,10 @@ async def test_json_rejects_rate_limit_delay_over_five_seconds(
         status=429,
     )
 
-    with pytest.raises(MatrixHTTPError, match="5 seconds"):
+    with pytest.raises(MatrixHTTPError, match="5 seconds") as caught:
         await http.json("GET", "/_matrix/client/v3/rooms/%21room%3Aexample.com/messages")
 
+    assert caught.value.retry_after == 5.001
     assert len(endpoint.requests) == 1
 
 

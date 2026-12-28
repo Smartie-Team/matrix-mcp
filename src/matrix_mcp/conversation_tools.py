@@ -25,6 +25,7 @@ from matrix_mcp.matrix_media import (
     UploadedMedia,
 )
 from matrix_mcp.matrix_moderation import MatrixModeration, PinnedEvents, PowerLevels  # noqa: TC001
+from matrix_mcp.matrix_move import MAX_MESSAGES, MoveResult, move_messages
 from matrix_mcp.matrix_rooms import (  # noqa: TC001
     CreatedRoom,
     DirectRoom,
@@ -38,6 +39,7 @@ from matrix_mcp.matrix_rooms import (  # noqa: TC001
 )
 from matrix_mcp.push_rules import ThreadMode  # noqa: TC001
 from matrix_mcp.thread_marks import LONGEST_NAME
+from matrix_mcp.threads import MAIN_TIMELINE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -290,6 +292,42 @@ class ConversationTools:
         async with self.client() as client:
             result = await client.events.set_thread_done(room_id, thread_id, done=done)
         return EventActionResult(event_id=result)
+
+    async def matrix_move_messages(  # noqa: PLR0913 - Where from, what, and where to.
+        self,
+        room_id: RoomID,
+        to_room_id: RoomID,
+        event_ids: Annotated[
+            list[EventID] | None, Field(min_length=1, max_length=MAX_MESSAGES)
+        ] = None,
+        thread_id: EventID | None = None,
+        to_thread_id: EventID | Literal["main"] = MAIN_TIMELINE,
+        allow_unencrypted: bool = False,  # noqa: FBT001, FBT002 - MCP exposes a named flag.
+    ) -> MoveResult:
+        """Move messages to another room or thread only when explicitly requested.
+
+        Pass event_ids, or thread_id (its first message) for a whole thread. to_thread_id is an
+        existing thread in to_room_id, by its first message, or "main" for the main timeline; a
+        thread moved there stays a thread, with its name and done mark. Replies always come along
+        with the first message of their thread; reactions do not.
+
+        Each message is sent again by the connected user, naming its author (which only clients
+        such as Kite show), and the original is deleted once the copy has arrived. Moving
+        messages of others takes the right to delete them. Polls and live locations cannot be
+        moved. Up to 200 messages, oldest first; this can take minutes when the homeserver limits
+        the rate. If it stops halfway (complete=false, or no answer), repeat the same call soon:
+        it goes on without duplicates.
+        """
+        async with self.client() as client:
+            return await move_messages(
+                client.events,
+                room_id,
+                to_room_id,
+                event_ids=event_ids,
+                thread_id=thread_id,
+                target_thread=None if to_thread_id == MAIN_TIMELINE else to_thread_id,
+                allow_unencrypted=allow_unencrypted,
+            )
 
     async def matrix_get_thread_notifications(
         self, room_id: RoomID, thread_id: EventID
@@ -656,6 +694,7 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         "matrix_unpin_message",
         "matrix_unban_user",
         "matrix_leave_room",
+        "matrix_move_messages",
         "matrix_set_power_level",
         "matrix_add_space_child",
     }
@@ -690,6 +729,7 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
     for name in (
         "matrix_edit_message",
         "matrix_redact_event",
+        "matrix_move_messages",
         "matrix_leave_room",
         "matrix_kick_user",
         "matrix_ban_user",

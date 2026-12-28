@@ -60,7 +60,7 @@ def register_save_media(
             data, served_type = await driver.media.download_bytes(
                 attachment.url, attachment=attachment, max_bytes=settings.attachment_max_bytes
             )
-            raw = await driver.events._fetch_event(room_id, event_id)  # noqa: SLF001
+            raw = await driver.events.fetch_event(room_id, event_id)
         finally:
             await driver.aclose()
         content = as_dict(raw.get("content"))

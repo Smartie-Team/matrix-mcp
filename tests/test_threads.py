@@ -404,6 +404,19 @@ async def test_a_follow_up_stays_until_others_talk_elsewhere(room: Room) -> None
     assert follow(ROOM) == "$a", "what was said before our last message no longer matters"
 
 
+async def test_a_message_we_moved_answers_nobody(room: Room) -> None:
+    await room.says("question", thread="$a", to_me=True)
+    content = {
+        "msgtype": "m.text",
+        "body": "moved",
+        "m.relates_to": {"rel_type": "m.thread", "event_id": "$a"},
+        "app.kite.moved_from": {"user_id": ALICE, "name": "Alice", "ts": 1},
+    }
+    await room.event("m.room.message", {"content": content}, sender=ME)
+    assert (ROOM, "$a") in room.listener.unanswered
+    assert ROOM not in room.listener.last_own
+
+
 async def test_an_old_question_no_longer_pulls_answers(room: Room) -> None:
     await room.says("question", thread="$a", to_me=True)
     late = time.time() - THREAD_FOLLOW_SECONDS - 1

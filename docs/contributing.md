@@ -70,6 +70,7 @@ src/matrix_mcp/
 ├── matrix_http.py         Bounded Matrix HTTP requests
 ├── matrix_media.py        Media upload and download
 ├── matrix_moderation.py   Kicks, bans, power levels, and pins
+├── matrix_move.py         Moving messages and threads to another room or thread
 ├── matrix_rooms.py        Invitations, direct chats, spaces, receipts, and unread catch-up
 ├── mcp_server.py          Local (stdio) tool registration
 └── tls.py                 TLS defaults
