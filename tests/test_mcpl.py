@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import AsyncMock
+from urllib.parse import quote
 
 import anyio
 import pytest
@@ -554,6 +556,103 @@ async def test_a_chat_listed_in_m_direct_becomes_a_dm_and_renames_are_announced(
     connection.calls.clear()
     await listener._announce_updates()
     assert connection.calls == []
+
+
+@pytest.mark.parametrize("auto_accept", [True, False])
+async def test_joined_room_is_announced_from_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, auto_accept: bool
+) -> None:
+    from nio import AsyncClient, SyncResponse  # noqa: PLC0415
+
+    from matrix_mcp.config import MatrixMCPConfig  # noqa: PLC0415
+    from matrix_mcp.matrix_rooms import MatrixRooms  # noqa: PLC0415
+
+    config = MatrixMCPConfig(
+        homeserver="http://127.0.0.1:9",
+        user_id=ME.user_id,
+        device_id="D",
+        access_token="test-token",
+    )
+    connection = _FakeConnection()
+    grant = Grant()
+    grant.assume_legacy()
+    crypto = type("Crypto", (), {"store_path": tmp_path / "e2ee-x"})()
+    inviter = "@alice:example.org"
+    listener = MatrixListener(
+        config,
+        ListenerSettings(invite_from=frozenset({inviter})),
+        cast("Any", connection),
+        grant,
+        cast("Any", crypto),
+    )
+    listener.state.since = "before-join"
+    room_id = GROUP.room_id
+    encryption = {
+        "type": "m.room.encryption",
+        "state_key": "",
+        "event_id": "$encryption",
+        "sender": inviter,
+        "origin_server_ts": 1,
+        "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+    }
+    snapshot = {
+        "next_batch": "after-join",
+        "rooms": {"join": {room_id: {"state": {"events": [encryption]}}}},
+    }
+    join_path = f"/_matrix/client/v3/join/{quote(room_id, safe='')}"
+    joined = False
+
+    def request(method: str, path: str, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal joined
+        if (method, path) == ("POST", join_path):
+            joined = True
+            return {"room_id": room_id}
+        assert (method, path) == ("GET", "/_matrix/client/v3/sync")
+        return snapshot if joined else {"next_batch": "before-join"}
+
+    matrix_json = AsyncMock(side_effect=request)
+    monkeypatch.setattr(listener.http, "json", matrix_json)
+    monkeypatch.setattr(listener, "_keys_housekeeping", AsyncMock())
+    monkeypatch.setattr("matrix_mcp.mcpl.listener.history.process_bundles", AsyncMock())
+
+    client = AsyncClient(config.normalized_homeserver, ME.user_id)
+    client.restore_login(ME.user_id, "D", "test-token")
+    listener.client = client
+
+    async def sync(**_kwargs: Any) -> Any:
+        response = SyncResponse.from_dict(snapshot)
+        await client.receive_response(response)
+        return response
+
+    monkeypatch.setattr(client, "sync", sync)
+    try:
+        if auto_accept:
+            member = {
+                "type": "m.room.member",
+                "state_key": ME.user_id,
+                "sender": inviter,
+                "content": {"membership": "invite"},
+            }
+            invitation = SyncResponse.from_dict(
+                {
+                    "next_batch": "invite",
+                    "rooms": {"invite": {room_id: {"invite_state": {"events": [member]}}}},
+                }
+            )
+            await listener._handle_invites(invitation)
+        else:
+            assert (await MatrixRooms(listener.http).join_room(room_id)).encrypted is True
+        assert [call.args for call in matrix_json.await_args_list if call.args[0] == "POST"] == [
+            ("POST", join_path)
+        ]
+        assert connection.calls == []
+        await listener._sync_once(first=False)
+    finally:
+        await client.close()
+    assert listener.rooms[room_id].encrypted is True
+    assert connection.calls == [
+        ("channels/changed", {"added": [descriptor(listener.rooms[room_id])]})
+    ]
 
 
 def test_tool_allowlist_removes_every_other_tool(caplog: pytest.LogCaptureFixture) -> None:

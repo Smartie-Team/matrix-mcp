@@ -20,6 +20,7 @@ from matrix_mcp.matrix_rooms import (
     CreatedRoom,
     DirectRoom,
     InvitationPage,
+    JoinedRoom,
     ReceiptList,
     SpaceChildren,
     SpaceChildResult,
@@ -141,9 +142,9 @@ class FakeRooms:
         self.calls.append(("invitations", kwargs))
         return InvitationPage(rooms=[], total=0, next_offset=None)
 
-    async def join(self, room_id_or_alias: str) -> str:
-        self.calls.append(("join", {"room_id_or_alias": room_id_or_alias}))
-        return "!joined"
+    async def join_room(self, room: str, *, via: list[str] | None = None) -> JoinedRoom:
+        self.calls.append(("join_room", {"room": room, "via": via}))
+        return JoinedRoom(room_id="!joined", already_joined=False, encrypted=True, name="General")
 
     async def leave(self, room_id: str, **kwargs: Any) -> None:
         self.calls.append(("leave", {"room_id": room_id, **kwargs}))
@@ -270,6 +271,15 @@ async def test_conversation_tools_expose_all_five_workflows() -> None:
     async with Client(create_mcp_server()) as client:
         names = {tool.name for tool in await client.list_tools()}
     assert names >= READ_TOOLS | WRITE_TOOLS
+
+
+async def test_join_room_schema_accepts_room_and_optional_via() -> None:
+    async with Client(create_mcp_server()) as client:
+        tool = next(tool for tool in await client.list_tools() if tool.name == "matrix_join_room")
+    assert tool.inputSchema["required"] == ["room"]
+    assert set(tool.inputSchema["properties"]) == {"room", "via"}
+    assert tool.annotations is not None
+    assert tool.annotations.idempotentHint is True
 
 
 async def test_conversation_tools_annotate_reads_and_mutations() -> None:
@@ -427,8 +437,8 @@ async def test_history_dispatch_accepts_domainless_room_id_without_marking_read(
         ),
         (
             "matrix_join_room",
-            {"room_id_or_alias": "#general:example.com"},
-            ("join", {"room_id_or_alias": "#general:example.com"}),
+            {"room": "#general:example.com", "via": ["example.net"]},
+            ("join_room", {"room": "#general:example.com", "via": ["example.net"]}),
         ),
         (
             "matrix_leave_room",
@@ -689,6 +699,14 @@ async def test_conversation_tool_dispatches_exact_arguments(
         result = await client.call_tool(name, arguments)
     assert not result.is_error
     assert driver.calls == [expected_call]
+    if name == "matrix_join_room":
+        assert result.structured_content == {
+            "room_id": "!joined",
+            "already_joined": False,
+            "name": "General",
+            "encrypted": True,
+            "joined_member_count": None,
+        }
 
 
 @pytest.mark.parametrize(

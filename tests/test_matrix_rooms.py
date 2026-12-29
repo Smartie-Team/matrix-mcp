@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -11,7 +12,7 @@ from aiohttp.test_utils import TestServer
 from matrix_mcp.config import MatrixMCPConfig
 from matrix_mcp.e2ee import DecryptedEvent
 from matrix_mcp.matrix_http import MatrixHTTP
-from matrix_mcp.matrix_rooms import CreatedRoom, MatrixRooms, SpaceChildResult
+from matrix_mcp.matrix_rooms import CreatedRoom, JoinedRoom, MatrixRooms, SpaceChildResult
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -24,6 +25,7 @@ ROOM_PATH = f"/_matrix/client/v3/rooms/{ROOM}"
 class RoomEndpoint:
     responses: dict[tuple[str, str], tuple[object, int]] = field(default_factory=dict)
     requests: list[dict[str, Any]] = field(default_factory=list)
+    after_join: dict[str, Any] | None = None
 
     async def handle(self, request: web.Request) -> web.Response:
         self.requests.append(
@@ -31,6 +33,7 @@ class RoomEndpoint:
                 "method": request.method,
                 "path": request.path,
                 "query": dict(request.query),
+                "via": request.query.getall("server_name", []),
                 "headers": dict(request.headers),
                 "body": await request.json() if request.can_read_body else None,
             }
@@ -38,6 +41,12 @@ class RoomEndpoint:
         data, status = self.responses.get(
             (request.method, request.path), ({"errcode": "M_NOT_FOUND"}, 404)
         )
+        if (
+            status == 200
+            and request.path.startswith("/_matrix/client/v3/join/")
+            and self.after_join
+        ):
+            self.responses[("GET", "/_matrix/client/v3/sync")] = (self.after_join, 200)
         return web.json_response(data, status=status)
 
 
@@ -89,6 +98,120 @@ async def test_join_resolves_room_ids_and_aliases(
     )
     assert await rooms.join(identifier) == ROOM
     assert endpoint.requests[-1]["method"] == "POST"
+
+
+def _joined_room_snapshot() -> dict[str, Any]:
+    events = [
+        {"type": "m.room.name", "state_key": "", "content": {"name": "Project"}},
+        {"type": "m.room.encryption", "state_key": "", "content": {}},
+    ]
+    joined = {"summary": {"m.joined_member_count": 12}, "state": {"events": events}}
+    return {"next_batch": "next", "rooms": {"join": {ROOM: joined}}}
+
+
+@pytest.mark.parametrize("room", [ROOM, "#project:example.com"])
+async def test_join_room_returns_metadata_and_forwards_via(
+    matrix: tuple[MatrixRooms, RoomEndpoint], room: str
+) -> None:
+    rooms, endpoint = matrix
+    endpoint.responses[("GET", "/_matrix/client/v3/sync")] = ({"next_batch": "before"}, 200)
+    endpoint.responses[("GET", "/_matrix/client/v3/directory/room/#project:example.com")] = (
+        {"room_id": ROOM, "servers": ["example.com"]},
+        200,
+    )
+    endpoint.responses[("POST", f"/_matrix/client/v3/join/{room}")] = ({"room_id": ROOM}, 200)
+    endpoint.after_join = _joined_room_snapshot()
+
+    via = ["example.net", "[2001:db8::1]:8448"]
+    assert await rooms.join_room(room, via=via) == JoinedRoom(
+        room_id=ROOM, name="Project", encrypted=True, joined_member_count=12, already_joined=False
+    )
+    [request] = [r for r in endpoint.requests if r["method"] == "POST"]
+    assert request["path"] == f"/_matrix/client/v3/join/{room}"
+    assert request["via"] == via
+    assert request["body"] == {}
+    room_filter = json.loads(endpoint.requests[-1]["query"]["filter"])["room"]
+    assert room_filter["rooms"] == [ROOM]
+    assert room_filter["timeline"]["limit"] == 0
+
+
+@pytest.mark.parametrize("room", [ROOM, "#project:example.com"])
+async def test_join_room_already_joined_skips_post(
+    matrix: tuple[MatrixRooms, RoomEndpoint], room: str
+) -> None:
+    rooms, endpoint = matrix
+    endpoint.responses[("GET", "/_matrix/client/v3/directory/room/#project:example.com")] = (
+        {"room_id": ROOM, "servers": ["example.com"]},
+        200,
+    )
+    endpoint.responses[("GET", "/_matrix/client/v3/sync")] = (_joined_room_snapshot(), 200)
+
+    assert await rooms.join_room(room) == JoinedRoom(
+        room_id=ROOM, name="Project", encrypted=True, joined_member_count=12, already_joined=True
+    )
+    assert all(r["method"] == "GET" for r in endpoint.requests)
+
+
+async def test_join_room_remembers_an_accepted_encrypted_invitation(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    remember_invite = AsyncMock()
+    rooms = MatrixRooms(rooms.http, remember_invite=remember_invite)
+    member = {
+        "type": "m.room.member",
+        "state_key": "@alice:example.com",
+        "sender": "@bob:example.com",
+        "content": {"membership": "invite"},
+    }
+    invite = {"invite_state": {"events": [member]}}
+    endpoint.responses[("GET", "/_matrix/client/v3/sync")] = (
+        {"next_batch": "before", "rooms": {"invite": {ROOM: invite}}},
+        200,
+    )
+    endpoint.responses[("POST", f"/_matrix/client/v3/join/{ROOM}")] = ({"room_id": ROOM}, 200)
+    endpoint.after_join = _joined_room_snapshot()
+
+    result = await rooms.join_room(ROOM)
+    assert result.encrypted is True
+    assert result.already_joined is False
+    remember_invite.assert_awaited_once_with(ROOM, "@bob:example.com")
+
+
+@pytest.mark.parametrize(
+    ("status", "errcode", "reason"),
+    [
+        (403, "M_FORBIDDEN", "This room is invite-only"),
+        (403, "M_FORBIDDEN", "You are banned from this room"),
+        (404, "M_NOT_FOUND", "Room not found"),
+        (429, "M_LIMIT_EXCEEDED", "Too many requests"),
+    ],
+)
+async def test_join_room_surfaces_server_refusal_without_retrying(
+    matrix: tuple[MatrixRooms, RoomEndpoint], status: int, errcode: str, reason: str
+) -> None:
+    rooms, endpoint = matrix
+    path = f"/_matrix/client/v3/join/{ROOM}"
+    endpoint.responses[("POST", path)] = (
+        {"errcode": errcode, "error": f"{reason}\n(token: test-token)", "retry_after_ms": 0},
+        status,
+    )
+
+    with pytest.raises(RuntimeError, match=rf"{status}.*{errcode}.*{reason}") as error:
+        await rooms.join_room(ROOM)
+    assert "test-token" not in str(error.value)
+    assert [(r["method"], r["path"]) for r in endpoint.requests] == [
+        ("GET", "/_matrix/client/v3/sync"),
+        ("POST", path),
+    ]
+
+
+async def test_join_room_succeeds_when_metadata_is_unavailable(
+    matrix: tuple[MatrixRooms, RoomEndpoint],
+) -> None:
+    rooms, endpoint = matrix
+    endpoint.responses[("POST", f"/_matrix/client/v3/join/{ROOM}")] = ({"room_id": ROOM}, 200)
+    assert await rooms.join_room(ROOM) == JoinedRoom(room_id=ROOM, already_joined=False)
 
 
 async def test_leave_passes_explicit_reason(matrix: tuple[MatrixRooms, RoomEndpoint]) -> None:

@@ -154,6 +154,30 @@ class FakeMatrix:
             return web.json_response({"chunk": []})
         if path.endswith("/sync"):
             self._record_conversation("unread", identity[0], path)
+            if json.loads(request.query.get("filter", "{}")).get("room", {}).get("rooms") == [
+                "!joined:example.com"
+            ]:
+                return web.json_response(
+                    {
+                        "next_batch": "sync",
+                        "rooms": {
+                            "join": {
+                                "!joined:example.com": {
+                                    "summary": {"m.joined_member_count": 2},
+                                    "state": {
+                                        "events": [
+                                            {
+                                                "type": "m.room.name",
+                                                "state_key": "",
+                                                "content": {"name": "General"},
+                                            }
+                                        ]
+                                    },
+                                }
+                            }
+                        },
+                    }
+                )
             return web.json_response({"next_batch": "sync", "rooms": {}})
         if "/join/" in path and request.method == "POST":
             self._record_conversation("join", identity[0], path)

@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from nio import JoinResponse, MegolmEvent, SyncResponse
+from nio import MegolmEvent, SyncResponse
 
 from matrix_mcp import history, threads
 from matrix_mcp import thread_marks as marks
@@ -29,6 +29,7 @@ from matrix_mcp.kite import MOVED, as_dict, is_round_video, is_voice, transcript
 from matrix_mcp.matrix_events import normalize_timeline_event
 from matrix_mcp.matrix_http import MatrixHTTP, quote_matrix_id
 from matrix_mcp.matrix_media import EventAttachment, MatrixMedia
+from matrix_mcp.matrix_rooms import MatrixRooms
 from matrix_mcp.mcpl import crosssign, transcribe
 from matrix_mcp.mcpl.incoming import (
     Attachment,
@@ -159,6 +160,7 @@ class MatrixListener:
         self.crypto = crypto
         self.http = http or MatrixHTTP(config)
         self.media = MatrixMedia(self.http)
+        self.membership = MatrixRooms(self.http)
         state_dir = settings.state_dir or crypto.store_path.parent
         self.state = ListenerState.load(state_dir / "mcpl-listener.json")
         self.me = Me(config.user_id)
@@ -513,9 +515,10 @@ class MatrixListener:
                     )
                     self.state.ignored_invites[room_id] = str(inviter)
                 continue
-            joined = await client.join(room_id)
-            if not isinstance(joined, JoinResponse):
-                _LOGGER.warning("could not join %s (invited by %s): %s", room_id, inviter, joined)
+            try:
+                await self.membership.join(room_id)
+            except (RuntimeError, ValueError) as exc:
+                _LOGGER.warning("could not join %s (invited by %s): %s", room_id, inviter, exc)
                 continue
             content = getattr(member, "content", None) or {}
             if content.get("is_direct") is True:

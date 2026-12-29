@@ -332,6 +332,12 @@ class MatrixE2EE:
         """Open (once) and return the device's crypto client; the caller must aclose() later."""
         return await self._session()
 
+    async def remember_invite(self, room_id: str, inviter: str) -> None:
+        """Record an accepted invitation for the usual room-key bundle checks."""
+        store = history.store_of(await self._session())
+        if store is not None:
+            store.note_invite(room_id, inviter)
+
     async def _session(
         self, *, catch_up: bool = True, disable_nio_verification: bool = False
     ) -> AsyncClient:
