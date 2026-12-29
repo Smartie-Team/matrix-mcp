@@ -727,6 +727,9 @@ async def test_two_users_tools_use_request_identity_without_local_files(
         assert not ({"file_path", "homeserver", "access_token", "http_url"} & properties.keys())
         if tool["name"] == "matrix_send_message":
             assert not ({"filename", "content_type"} & properties.keys())
+        if tool["name"] == "matrix_join_room":
+            assert tool["inputSchema"]["required"] == ["room"]
+            assert set(properties) == {"room", "via"}
         # user_id may only name a target user, never the identity a tool acts as.
         if tool["name"] not in {
             "matrix_invite_user",
@@ -781,9 +784,15 @@ async def test_two_users_conversation_tools_keep_request_identity(browser: OAuth
         joined = await browser.call(
             access,
             "matrix_join_room",
-            {"room_id_or_alias": "#general:example.com"},
+            {"room": "#general:example.com", "via": ["example.net"]},
         )
-        assert joined["structuredContent"]["room_id"] == "!joined:example.com"
+        assert joined["structuredContent"] == {
+            "room_id": "!joined:example.com",
+            "already_joined": False,
+            "name": "General",
+            "encrypted": False,
+            "joined_member_count": 2,
+        }
         uploaded = await browser.call(
             access,
             "matrix_upload_media",
@@ -826,7 +835,7 @@ async def test_two_users_conversation_tools_keep_request_identity(browser: OAuth
         ("matrix_read_history", {"room_id": "not-a-room"}),
         ("matrix_get_event_context", {"room_id": "!v12hash", "event_id": "event"}),
         ("matrix_reply", {"room_id": "!v12hash", "event_id": "$event", "body": ""}),
-        ("matrix_join_room", {"room_id_or_alias": "general"}),
+        ("matrix_join_room", {"room": "general"}),
         ("matrix_get_unread", {"limit": 0}),
         ("matrix_upload_media", {"data_base64": "%%%", "filename": "bad.txt"}),
         ("matrix_download_media", {"media_url": "https://example.com/media"}),

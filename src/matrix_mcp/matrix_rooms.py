@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import suppress
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
@@ -11,6 +12,8 @@ from pydantic import BaseModel, Field, ValidationError
 from matrix_mcp.matrix_http import MatrixHTTPError, quote_matrix_id, uncached_sync_filter
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from matrix_mcp.e2ee import RoomCrypto
     from matrix_mcp.matrix_http import MatrixHTTP
 
@@ -61,6 +64,16 @@ class InvitationPage(BaseModel):
     rooms: list[Invitation]
     total: int
     next_offset: int | None
+
+
+class JoinedRoom(BaseModel):
+    room_id: str
+    already_joined: bool
+    name: str | None = None
+    encrypted: bool | None = Field(
+        default=None, description="Whether the room is end-to-end encrypted, if known."
+    )
+    joined_member_count: int | None = None
 
 
 class MentionEvent(BaseModel):
@@ -206,6 +219,7 @@ class _RoomData(BaseModel):
     ephemeral: _EventBatch = Field(default_factory=_EventBatch)
     timeline: _Timeline = Field(default_factory=_Timeline)
     unread_notifications: _Counts = Field(default_factory=_Counts)
+    summary: dict[str, object] | None = None
 
 
 class _Rooms(BaseModel):
@@ -245,9 +259,16 @@ class _JoinedRooms(BaseModel):
 
 
 class MatrixRooms:
-    def __init__(self, http: MatrixHTTP, crypto: RoomCrypto | None = None) -> None:
+    def __init__(
+        self,
+        http: MatrixHTTP,
+        crypto: RoomCrypto | None = None,
+        *,
+        remember_invite: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> None:
         self.http = http
         self.crypto = crypto
+        self._remember_invite = remember_invite
 
     async def invitations(self, *, limit: int = 50, offset: int = 0) -> InvitationPage:
         _validate_page(limit, offset)
@@ -277,10 +298,71 @@ class MatrixRooms:
             next_offset=_next_offset(len(invitations), offset, limit),
         )
 
-    async def join(self, room_id_or_alias: str) -> str:
+    async def join(self, room_id_or_alias: str, *, via: list[str] | None = None) -> str:
         target = _identifier(room_id_or_alias, sigils="!#")
-        result = await self.http.json("POST", f"/_matrix/client/v3/join/{target}", body={})
+        result = await self.http.json(
+            "POST",
+            f"/_matrix/client/v3/join/{target}",
+            body={},
+            params={"server_name": via} if via else None,
+            retry_rate_limits=False,
+        )
         return _room_result(result)
+
+    async def join_room(self, room: str, *, via: list[str] | None = None) -> JoinedRoom:
+        target = _identifier(room, sigils="!#")
+        # A failed lookup or snapshot does not decide access to the room.
+        resolved = None
+        with suppress(RuntimeError, ValueError):
+            resolved = (
+                _room_result(
+                    await self.http.json("GET", f"/_matrix/client/v3/directory/room/{target}")
+                )
+                if room.startswith("#")
+                else room
+            )
+        before = await self._join_snapshot(resolved) if resolved else _Rooms()
+        if resolved and resolved in before.join:
+            return _joined_room_result(resolved, before, already_joined=True)
+
+        try:
+            room_id = await self.join(room, via=via)
+        except MatrixHTTPError as exc:
+            msg = f"Could not join {room}: {exc}"
+            if exc.server_message:
+                msg = f"{msg}. {exc.server_message}"
+            raise RuntimeError(msg) from exc
+
+        after = await self._join_snapshot(room_id)
+        result = _joined_room_result(room_id, after, already_joined=False)
+        if self._remember_invite is not None and result.encrypted is not False:
+            invite = before.invite.get(room_id)
+            if invite is not None and (inviter := _inviter(invite, self.http.user_id)):
+                with suppress(RuntimeError, OSError):
+                    await self._remember_invite(room_id, inviter)
+        return result
+
+    async def _join_snapshot(self, room_id: str) -> _Rooms:
+        # A join can succeed even when a separate metadata read fails.
+        with suppress(RuntimeError):
+            snapshot = await self._filtered_sync(
+                {
+                    "presence": {"types": []},
+                    "account_data": {"types": []},
+                    "room": {
+                        "rooms": [room_id],
+                        "state": {
+                            "types": ["m.room.name", "m.room.encryption", "m.room.member"],
+                            "lazy_load_members": True,
+                        },
+                        "timeline": {"limit": 0, "types": []},
+                        "ephemeral": {"types": []},
+                        "account_data": {"types": []},
+                    },
+                }
+            )
+            return snapshot.rooms
+        return _Rooms()
 
     async def leave(self, room_id: str, *, reason: str | None = None) -> None:
         room = _identifier(room_id, sigils="!")
@@ -925,6 +1007,31 @@ def _room_result(result: dict[str, Any]) -> str:
         raise RuntimeError(msg)  # noqa: TRY004 - Invalid upstream response, not caller input.
     _identifier(room_id, sigils="!")
     return room_id
+
+
+def _joined_room_result(room_id: str, rooms: _Rooms, *, already_joined: bool) -> JoinedRoom:
+    result = JoinedRoom(room_id=room_id, already_joined=already_joined)
+    if state := rooms.join.get(room_id):
+        events = [event for event in state.state.events if event.get("state_key") == ""]
+        result.name = _state_value(events, "m.room.name", "name")
+        result.encrypted = any(event.get("type") == "m.room.encryption" for event in events)
+        count = (state.summary or {}).get("m.joined_member_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            result.joined_member_count = count
+    return result
+
+
+def _inviter(invite: _RoomData, user_id: str) -> str | None:
+    return next(
+        (
+            _string(event.get("sender"))
+            for event in invite.invite_state.events
+            if event.get("type") == "m.room.member"
+            and event.get("state_key") == user_id
+            and _content(event).get("membership") == "invite"
+        ),
+        None,
+    )
 
 
 def _validate_users(user_ids: list[str]) -> None:

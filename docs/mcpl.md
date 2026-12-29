@@ -9,7 +9,7 @@ With an MCPL host that grants the feature set `matrix.messaging`:
 - Every joined room (spaces excepted) is registered as the channel `matrix:<room id>`. Direct
   rooms are marked `kind: dm`: rooms joined from a direct invitation, and rooms in the account's
   `m.direct` list (such as a chat started with `matrix_create_dm`). Rooms joined later, including
-  ones the agent creates, are added with `channels/changed`; a rename, a room becoming direct, or
+  through `matrix_join_room`, are added with `channels/changed` on sync. A rename, a room becoming direct, or
   a change of encryption is sent as an `updated` descriptor.
 - New messages arrive as `channels/incoming`, decrypted, with a speaker header that carries the
   event ID (`Name (@user:server) [message_id $event]: text`), the replied-to message, and the

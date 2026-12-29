@@ -206,6 +206,9 @@ class FakeCrypto:
     ) -> tuple[str, dict[str, Any]]:
         raise AssertionError((room_id, event_type, content))
 
+    async def remember_invite(self, room_id: str, inviter: str) -> None:
+        raise AssertionError((room_id, inviter))
+
     async def aclose(self) -> None:
         self.closed = True
 

@@ -90,6 +90,7 @@ As far as we know, Matrix MCP is the only Matrix MCP server that runs both as a 
 | Catch-up | `matrix_get_unread`, `matrix_mark_read` |
 
 All actions use the connected account's Matrix permissions.
+On the owner's request, `matrix_join_room` accepts an invitation or joins a public room by ID or alias.
 The [Tool Reference](https://matrix-mcp.mindroom.chat/usage/) has arguments, examples, and limits for each tool.
 
 ## Development

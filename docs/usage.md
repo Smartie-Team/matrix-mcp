@@ -360,13 +360,17 @@ It does not automatically join the invited user.
 
 ```text
 matrix_list_invitations(limit=25)
-matrix_join_room(room_id_or_alias="!invited:example.com")
-matrix_join_room(room_id_or_alias="#project:example.com")
+matrix_join_room(room="!invited:example.com")
+matrix_join_room(room="#project:example.com", via=["example.net"])
 matrix_leave_room(room_id="!room:example.com", reason="No longer needed")
 matrix_create_room(name="Project planning", invite=["@bob:example.com"])
 ```
 
-Joining an invited room accepts its invitation; leaving an invited room declines it.
+On the owner's request, `matrix_join_room` accepts a pending invitation or joins a room the homeserver allows, including a public room without an invitation.
+Use a raw Matrix room ID or alias. Supply `via` with server names if the homeserver needs help finding a remote room.
+The result includes `room_id`, `already_joined`, and the room's `name`, `encrypted`, and `joined_member_count` when available.
+If the homeserver refuses the join, the tool reports its reason when provided.
+Leaving an invited room declines the invitation.
 Invitation pages return `next_offset`; each page reflects a new filtered sync snapshot.
 ```text
 matrix_create_room(name="Notes", encrypted=true, space_id="!space:example.com")

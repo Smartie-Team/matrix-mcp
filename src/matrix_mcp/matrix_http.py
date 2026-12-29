@@ -18,7 +18,7 @@ from matrix_mcp.http_headers import resolve_http_headers
 from matrix_mcp.tls import default_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
     from contextlib import AbstractAsyncContextManager
 
     from matrix_mcp.config import MatrixMCPConfig
@@ -46,10 +46,12 @@ class MatrixHTTPError(RuntimeError):
         status_code: int,
         errcode: str | None = None,
         retry_after: float | None = None,
+        server_message: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.errcode = errcode
+        self.server_message = server_message
         # Seconds a rate-limited caller was asked to wait.
         self.retry_after = retry_after
 
@@ -104,10 +106,18 @@ class MatrixHTTP:
         body: dict[str, object] | None = None,
         content: bytes | None = None,
         headers: dict[str, str] | None = None,
-        params: dict[str, str | int] | None = None,
+        params: Mapping[str, str | int | list[str]] | None = None,
+        retry_rate_limits: bool = True,
     ) -> dict[str, Any]:
         result = await self._request(
-            method, path, body=body, content=content, headers=headers, params=params, array=False
+            method,
+            path,
+            body=body,
+            content=content,
+            headers=headers,
+            params=params,
+            array=False,
+            retry_rate_limits=retry_rate_limits,
         )
         return cast("dict[str, Any]", result)
 
@@ -132,8 +142,9 @@ class MatrixHTTP:
         body: dict[str, object] | None,
         content: bytes | None,
         headers: dict[str, str] | None,
-        params: dict[str, str | int] | None,
+        params: Mapping[str, str | int | list[str]] | None,
         array: bool,
+        retry_rate_limits: bool = True,
     ) -> dict[str, Any] | list[Any]:
         if not path.startswith("/"):
             msg = "Matrix API path must start with '/'"
@@ -172,7 +183,7 @@ class MatrixHTTP:
                 if isinstance(payload, list):
                     return payload
                 errcode = _safe_errcode(payload.get("errcode"))
-                if await retry_rate_limited(
+                if retry_rate_limits and await retry_rate_limited(
                     response,
                     payload,
                     attempt=attempt,
@@ -188,6 +199,9 @@ class MatrixHTTP:
                         errcode=errcode,
                         retry_after=_retry_delay(response, payload)
                         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+                        else None,
+                        server_message=_server_message(payload.get("error"), self._access_token)
+                        if response.is_client_error
                         else None,
                     )
                 return payload
@@ -373,3 +387,12 @@ def _retry_delay(response: httpx.Response, payload: dict[str, Any]) -> float:
 
 def _safe_errcode(value: object) -> str | None:
     return value if isinstance(value, str) and _ERRCODE_PATTERN.fullmatch(value) else None
+
+
+def _server_message(value: object, access_token: str) -> str | None:
+    # Keep upstream prose out of default error messages and logs. A caller can opt in.
+    if not isinstance(value, str):
+        return None
+    redacted = value.replace(access_token, "[redacted]")
+    printable = "".join(char if char.isprintable() else " " for char in redacted)
+    return " ".join(printable.split())[:300] or None

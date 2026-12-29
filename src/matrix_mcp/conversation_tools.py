@@ -30,6 +30,7 @@ from matrix_mcp.matrix_rooms import (  # noqa: TC001
     CreatedRoom,
     DirectRoom,
     InvitationPage,
+    JoinedRoom,
     MatrixRooms,
     ReceiptList,
     SpaceChildren,
@@ -94,12 +95,6 @@ class EventActionResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event_id: str
-
-
-class RoomActionResult(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    room_id: str
 
 
 class StatusResult(BaseModel):
@@ -405,11 +400,16 @@ class ConversationTools:
         async with self.client() as client:
             return await client.rooms.invitations(limit=limit, offset=offset)
 
-    async def matrix_join_room(self, room_id_or_alias: RoomIDOrAlias) -> RoomActionResult:
-        """Join a room only when the user explicitly requests it, using a raw ID or alias."""
+    async def matrix_join_room(
+        self, room: RoomIDOrAlias, via: list[str] | None = None
+    ) -> JoinedRoom:
+        """Join a Matrix room on the owner's request, using a raw room ID or alias.
+
+        Accept a pending invitation or join any room the homeserver allows, including public
+        rooms. Pass via server names when needed to find a remote room.
+        """
         async with self.client() as client:
-            result = await client.rooms.join(room_id_or_alias)
-        return RoomActionResult(room_id=result)
+            return await client.rooms.join_room(room, via=via)
 
     async def matrix_leave_room(
         self,
@@ -693,6 +693,7 @@ def register_conversation_tools(server: FastMCP, tools: ConversationTools) -> No
         "matrix_pin_message",
         "matrix_unpin_message",
         "matrix_unban_user",
+        "matrix_join_room",
         "matrix_leave_room",
         "matrix_move_messages",
         "matrix_set_power_level",

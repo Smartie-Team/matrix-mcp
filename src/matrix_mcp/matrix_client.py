@@ -231,7 +231,11 @@ class NioMatrixDriver:
         self.crypto = shared or (MatrixE2EE(config) if e2ee else None)
         self.http = MatrixHTTP(config)
         self.events = MatrixEvents(self.http, crypto=self.crypto)
-        self.rooms = MatrixRooms(self.http, crypto=self.crypto)
+        self.rooms = MatrixRooms(
+            self.http,
+            crypto=self.crypto,
+            remember_invite=self.crypto.remember_invite if self.crypto is not None else None,
+        )
         self.media = MatrixMedia(self.http)
         self.moderation = MatrixModeration(self.http)
         self._client = AsyncClient(
