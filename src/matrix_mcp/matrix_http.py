@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from matrix_mcp.config import MatrixMCPConfig
 
 
+DEFAULT_TIMEOUT_SECONDS = 30.0
 _MAX_JSON_BYTES = 2 * 1024 * 1024
 _MAX_RATE_LIMIT_DELAY_SECONDS = 5.0
 _MAX_RETRY_AFTER_MS = 86_400_000  # A server may send a number no float can hold.
@@ -72,7 +73,9 @@ class MatrixHTTP:
             raise ValueError(msg)
         self.user_id = config.user_id
 
-    def client(self) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+    def client(
+        self, *, timeout: float | httpx.Timeout = DEFAULT_TIMEOUT_SECONDS
+    ) -> AbstractAsyncContextManager[httpx.AsyncClient]:
         try:
             headers = resolve_http_headers(
                 self._config.http_headers,
@@ -91,7 +94,7 @@ class MatrixHTTP:
         return httpx.AsyncClient(
             base_url=f"{self._homeserver}/",
             headers=headers,
-            timeout=30,
+            timeout=timeout,
             follow_redirects=False,
             verify=default_ssl_context(),
         )
@@ -105,9 +108,18 @@ class MatrixHTTP:
         content: bytes | None = None,
         headers: dict[str, str] | None = None,
         params: dict[str, str | int] | None = None,
+        # HTTPX manages timeouts per request phase.
+        timeout: float | httpx.Timeout = DEFAULT_TIMEOUT_SECONDS,  # noqa: ASYNC109
     ) -> dict[str, Any]:
         result = await self._request(
-            method, path, body=body, content=content, headers=headers, params=params, array=False
+            method,
+            path,
+            body=body,
+            content=content,
+            headers=headers,
+            params=params,
+            array=False,
+            timeout=timeout,
         )
         return cast("dict[str, Any]", result)
 
@@ -124,7 +136,7 @@ class MatrixHTTP:
         )
         return cast("list[Any]", result)
 
-    async def _request(  # noqa: PLR0913
+    async def _request(  # noqa: C901, PLR0913
         self,
         method: str,
         path: str,
@@ -134,6 +146,7 @@ class MatrixHTTP:
         headers: dict[str, str] | None,
         params: dict[str, str | int] | None,
         array: bool,
+        timeout: float | httpx.Timeout = DEFAULT_TIMEOUT_SECONDS,  # noqa: ASYNC109
     ) -> dict[str, Any] | list[Any]:
         if not path.startswith("/"):
             msg = "Matrix API path must start with '/'"
@@ -147,7 +160,7 @@ class MatrixHTTP:
         request_headers = dict(headers or {})
         request_headers["Accept-Encoding"] = "identity"
         url = f"{self._homeserver}{path}"
-        async with self.client() as client:
+        async with self.client(timeout=timeout) as client:
             for attempt in range(RATE_LIMIT_RETRIES + 1):
                 try:
                     async with client.stream(
@@ -164,6 +177,11 @@ class MatrixHTTP:
                             )
                             raise MatrixHTTPError(msg, status_code=response.status_code)
                         response_content = await _read_bounded(response)
+                except httpx.TimeoutException as exc:
+                    # A timeout can come after the server acted on the request, so it is a
+                    # no-response error: callers such as matrix_move retry it as unclear.
+                    msg = "Matrix API request timed out"
+                    raise MatrixNoResponseError(msg) from exc
                 except httpx.HTTPError as exc:
                     msg = "Matrix API request failed before receiving a response"
                     raise MatrixNoResponseError(msg) from exc
