@@ -12,7 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from matrix_mcp.config import MatrixMCPConfig
-from matrix_mcp.matrix_http import MatrixHTTP, MatrixHTTPError
+from matrix_mcp.matrix_http import MatrixHTTP, MatrixHTTPError, MatrixNoResponseError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -148,6 +148,7 @@ async def test_json_respects_timeout_override(
                 await http.json("GET", path, timeout=httpx.Timeout(2.0, read=0.02))
     finally:
         release_response.set()
+    assert isinstance(caught.value, MatrixNoResponseError)
     assert isinstance(caught.value.__cause__, httpx.ReadTimeout)
 
 

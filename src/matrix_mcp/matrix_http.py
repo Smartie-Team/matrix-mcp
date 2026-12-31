@@ -112,7 +112,14 @@ class MatrixHTTP:
         timeout: float | httpx.Timeout = DEFAULT_TIMEOUT_SECONDS,  # noqa: ASYNC109
     ) -> dict[str, Any]:
         result = await self._request(
-            method, path, body=body, content=content, headers=headers, params=params, array=False
+            method,
+            path,
+            body=body,
+            content=content,
+            headers=headers,
+            params=params,
+            array=False,
+            timeout=timeout,
         )
         return cast("dict[str, Any]", result)
 
@@ -129,7 +136,7 @@ class MatrixHTTP:
         )
         return cast("list[Any]", result)
 
-    async def _request(  # noqa: PLR0913
+    async def _request(  # noqa: C901, PLR0913
         self,
         method: str,
         path: str,
@@ -139,6 +146,7 @@ class MatrixHTTP:
         headers: dict[str, str] | None,
         params: dict[str, str | int] | None,
         array: bool,
+        timeout: float | httpx.Timeout = DEFAULT_TIMEOUT_SECONDS,  # noqa: ASYNC109
     ) -> dict[str, Any] | list[Any]:
         if not path.startswith("/"):
             msg = "Matrix API path must start with '/'"
@@ -170,8 +178,10 @@ class MatrixHTTP:
                             raise MatrixHTTPError(msg, status_code=response.status_code)
                         response_content = await _read_bounded(response)
                 except httpx.TimeoutException as exc:
+                    # A timeout can come after the server acted on the request, so it is a
+                    # no-response error: callers such as matrix_move retry it as unclear.
                     msg = "Matrix API request timed out"
-                    raise RuntimeError(msg) from exc
+                    raise MatrixNoResponseError(msg) from exc
                 except httpx.HTTPError as exc:
                     msg = "Matrix API request failed before receiving a response"
                     raise MatrixNoResponseError(msg) from exc
